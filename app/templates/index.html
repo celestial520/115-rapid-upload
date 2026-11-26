@@ -530,9 +530,12 @@ async function refresh(){
     if($('retryTip')){
       const n = s.held_count || 0;
       const m = s.retry_check_min || 0;
-      $('retryTip').textContent = n
-        ? `当前 ${n} 个文件被拦截${m > 0 ? `，每隔 ${m} 分钟自动核实一次` : '，只在每日扫描时重试'}`
-        : (m > 0 ? `没有待重试的文件（间隔 ${m} 分钟）` : '');
+      const q = s.backlog_count || 0;
+      const parts = [];
+      if(n) parts.push(`当前 ${n} 个文件被拦截${m > 0 ? `，每隔 ${m} 分钟自动核实一次` : '，只在每日扫描时重试'}`);
+      else if(m > 0) parts.push(`没有待重试的文件（间隔 ${m} 分钟）`);
+      if(q) parts.push(`还有 ${q} 个文件在排队上传`);
+      $('retryTip').textContent = parts.join(' · ');
     }
 
     if($('removeTip')){

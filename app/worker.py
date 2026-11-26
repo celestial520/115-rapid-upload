@@ -92,6 +92,11 @@ class Worker:
         self._tr_progress: Dict[str, Any] = {}
         # 文件路径 -> 所属种子 hash（判断"整个种子传完"用）
         self._tr_file_hash: Dict[str, str] = {}
+        # 因每轮限额没跑完的文件：task_id -> {"paths": {路径: Path}, "source": 来源}
+        # 主循环会接着消化，而不是等到第二天的定时扫描。
+        # 记下来源很重要——TR 触发的要保留 source="tr"，否则种子进度和自动移除会漏
+        self._backlog: Dict[str, Dict[str, Any]] = {}
+        self._backlog_at: float = 0.0
         # 115 风控冷却：命中 429/405 后暂停上传，到点自动恢复（落盘，重启不清零）
         self.risk_state: Dict[str, Any] = dict(self.state.get("risk") or {})
         self.risk_state.setdefault("until", 0.0)
@@ -181,6 +186,7 @@ class Worker:
                             logger.info(f"[worker] {label}，立即处理 {detail}")
                             self.run_once(skip_stable=True, event_files=buckets, source=src)
                     self._maybe_daily_scan(cfg)
+                    self._maybe_continue_backlog(cfg)
                     self._maybe_retry_held(cfg)
                     self._maybe_cleanup(cfg)
                     self._flush_notifications()
@@ -194,6 +200,34 @@ class Worker:
         """下载器关闭后清掉残留的路径映射警告，避免页面上一直挂着历史错误"""
         if self.tr_state.get("missing"):
             self.tr_state["missing"] = {}
+
+    def _maybe_continue_backlog(self, cfg: Dict[str, Any]) -> None:
+        """
+        上一轮因为「每轮最多处理 N 个」没跑完的文件，这里接着消化。
+        否则一次导入几百个文件要按天数才传完，实际上是永远传不完。
+        """
+        if not self._backlog or self.running_scan:
+            return
+        # 两批之间也留出间隔，别把限流绕过去了
+        gap = max(3, min(30, int(cfg.get("upload_delay_sec") or 0)))
+        if time.time() - float(self._backlog_at or 0) < gap:
+            return
+        # 按来源分组：TR 触发的继续按 tr 处理，种子进度才不会漏
+        groups: Dict[str, Dict[str, List[Path]]] = {}
+        for task_id, item in self._backlog.items():
+            paths = list((item or {}).get("paths", {}).values())
+            if not paths:
+                continue
+            src = str((item or {}).get("source") or "backlog")
+            groups.setdefault(src, {})[task_id] = paths
+        self._backlog = {}
+        self._backlog_at = time.time()
+        if not groups:
+            return
+        for src, buckets in groups.items():
+            total = sum(len(v) for v in buckets.values())
+            logger.info(f"[worker] 继续处理上轮剩下的 {total} 个文件（来源 {src}）")
+            self.run_once(skip_stable=True, event_files=buckets, source=src)
 
     def _maybe_retry_held(self, cfg: Dict[str, Any]) -> None:
         """
@@ -509,6 +543,7 @@ class Worker:
             self._risk_logged = False
 
             for task in tasks:
+                task_id = str(task.get("id") or "default")
                 if self._stop.is_set():
                     break
                 watch = Path(str(task.get("watch_dir") or "")).expanduser()
@@ -524,11 +559,11 @@ class Worker:
                 if event_files is not None:
                     candidates = [
                         p
-                        for p in event_files.get(str(task.get("id") or "default"), [])
+                        for p in event_files.get(task_id, [])
                         if self._acceptable(p, cfg)
                     ]
                 else:
-                    candidates = self._list_candidates(watch, cfg)
+                    candidates = self._list_candidates(watch, cfg, task)
 
                 # 没轮到的事件文件放回 _pending，下一轮继续；全量扫描的文件本来就会再扫到
                 def requeue(paths: List[Path]) -> None:
@@ -548,9 +583,16 @@ class Worker:
                         if event_files is not None:
                             requeue([p for p in candidates if p != path])
                         break
-                    # 每轮上限：超出的放回队列，留到下一轮，不会丢
+                    # 每轮上限：超出的进续跑队列，主循环会接着处理，
+                    # 不然要等到明天的定时扫描才继续（190 个文件能拖半个月）
                     if processed >= max_files:
-                        requeue(candidates[candidates.index(path):])
+                        rest = candidates[candidates.index(path):]
+                        skipped += len(rest)
+                        bucket = self._backlog.setdefault(
+                            task_id, {"paths": {}, "source": source}
+                        )
+                        for p in rest:
+                            bucket["paths"][p.as_posix()] = p
                         break
                     # 相邻文件之间强制间隔，降低 115 的请求速率
                     if processed > 0 and delay > 0:
@@ -900,15 +942,42 @@ class Worker:
                 return True
         return False
 
-    def _list_candidates(self, watch: Path, cfg: Dict[str, Any]) -> List[Path]:
+    def _already_done(self, path: Path, watch: Path, task: Dict[str, Any]) -> bool:
+        """这个文件是不是已经传过、而且之后没再变过（大小和时间都没变）"""
+        try:
+            rel = path.relative_to(watch).as_posix()
+        except Exception:
+            return False
+        key = f"{task.get('id') or 'default'}|{rel}"
+        record = (self.state.get("files") or {}).get(key) or {}
+        if record.get("status") != "done":
+            return False
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        return (
+            record.get("size") == int(stat.st_size)
+            and record.get("mtime") == int(stat.st_mtime)
+        )
+
+    def _list_candidates(
+        self, watch: Path, cfg: Dict[str, Any], task: Optional[Dict[str, Any]] = None
+    ) -> List[Path]:
         """
-        兜底全量扫描：监控目录下的所有文件都算候选（不看扩展名）
+        兜底全量扫描：监控目录下还没传过的文件才算候选（不看扩展名）。
+        必须排除已完成的，否则目录里老文件会一直排在前面占满每轮的限额，
+        新文件永远轮不到——"180 个文件很多天没传"就是这么来的。
         """
         iterator = watch.rglob("*") if cfg.get("recursive", True) else watch.glob("*")
+        task = task or {}
         result: List[Path] = []
         for path in iterator:
-            if self._acceptable(path, cfg):
-                result.append(path)
+            if not self._acceptable(path, cfg):
+                continue
+            if task and self._already_done(path, watch, task):
+                continue
+            result.append(path)
         result.sort(key=lambda p: p.stat().st_mtime)
         return result
 
