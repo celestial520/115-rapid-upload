@@ -2,6 +2,7 @@
 115秒传助手 · Web 控制台
 """
 import io
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -27,7 +28,7 @@ TEMPLATE = BASE_DIR / "templates" / "index.html"
 LOGIN_TEMPLATE = BASE_DIR / "templates" / "login.html"
 
 # 版本号：页面右上角会显示，用来确认容器是否真的更新了
-APP_VERSION = "1.6"
+APP_VERSION = "1.7"
 
 load_settings()
 auth = Auth()
@@ -69,23 +70,32 @@ def login_page(request: Request) -> Response:
 
 
 _login_fail: Dict[str, Dict[str, float]] = {}
+_login_lock = threading.Lock()
 _LOGIN_MAX_DELAY = 3.0
+_LOGIN_TTL = 3600.0
 
 
 def _login_throttle(client_key: str, failed: bool) -> None:
     """
     登录失败次数越多，下一次越慢，挡一下暴力破解
     """
-    import time as _time
-
-    record = _login_fail.setdefault(client_key, {"count": 0, "last": 0.0})
-    if not failed:
-        record["count"] = 0
-        return
-    record["count"] = min(record["count"] + 1, 20)
-    record["last"] = _time.time()
-    if record["count"] >= 5:
-        _time.sleep(min(_LOGIN_MAX_DELAY, 0.4 * (record["count"] - 4)))
+    now = time.time()
+    delay = 0.0
+    with _login_lock:
+        # 清理超过 1 小时的旧记录，避免内存持续增长
+        expired = [k for k, v in _login_fail.items() if now - float(v.get("last") or 0) > _LOGIN_TTL]
+        for k in expired:
+            _login_fail.pop(k, None)
+        if not failed:
+            _login_fail.pop(client_key, None)
+            return
+        record = _login_fail.setdefault(client_key, {"count": 0, "last": 0.0})
+        record["count"] = min(record["count"] + 1, 20)
+        record["last"] = now
+        if record["count"] >= 5:
+            delay = min(_LOGIN_MAX_DELAY, 0.4 * (record["count"] - 4))
+    if delay > 0:
+        time.sleep(delay)
 
 
 @app.post("/api/login")
@@ -128,9 +138,10 @@ def api_account(request: Request) -> Dict[str, Any]:
 def api_password(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     old = str(payload.get("old_password") or "")
     new = str(payload.get("new_password") or "")
-    confirm = str(payload.get("confirm_password") or new)
-    if new != confirm:
-        raise HTTPException(status_code=400, detail="两次输入的新密码不一致")
+    if "confirm_password" in payload:
+        confirm = str(payload.get("confirm_password") or "")
+        if new != confirm:
+            raise HTTPException(status_code=400, detail="两次输入的新密码不一致")
     error = auth.change_password(old, new)
     if error:
         raise HTTPException(status_code=400, detail=error)
@@ -207,6 +218,13 @@ def index() -> str:
 def api_status() -> Dict[str, Any]:
     cfg = get_settings()
     token = client.token_info()
+    snap = worker.status_snapshot()
+    tr_remove_list = snap["tr_remove_list"]
+    next_remove = ""
+    if tr_remove_list:
+        nearest = min(tr_remove_list, key=lambda v: float((v or {}).get("due") or 0))
+        remain_sec = max(0, int(float((nearest or {}).get("due") or 0) - time.time()))
+        next_remove = f"{(nearest or {}).get('name')}（{remain_sec} 秒后）"
     return {
         "version": APP_VERSION,
         "enabled": bool(cfg.get("enabled")),
@@ -217,17 +235,9 @@ def api_status() -> Dict[str, Any]:
         "daily_scan_time": cfg.get("daily_scan_time"),
         "retry_check_min": int(cfg.get("retry_check_min") or 0),
         # 因每轮限额还排在队里、没开始传的文件数
-        "backlog_count": sum(
-            len((v or {}).get("paths", {})) for v in (worker._backlog or {}).values()
-        ),
-        "held_count": len(
-            [
-                v
-                for v in (worker.state.get("files") or {}).values()
-                if (v or {}).get("status") == "held"
-            ]
-        ),
-        "last_daily_scan": worker.state.get("last_daily_scan") or "",
+        "backlog_count": snap["backlog_count"],
+        "held_count": snap["held_count"],
+        "last_daily_scan": snap["last_daily_scan"],
         "cleanup_enabled": cfg.get("cleanup_enabled"),
         "cleanup_time": cfg.get("cleanup_time"),
         "watch_events_enabled": bool(cfg.get("watch_events_enabled", True)),
@@ -240,17 +250,13 @@ def api_status() -> Dict[str, Any]:
         )
         if worker.event_state.get("last_event_at")
         else "",
-        "pending_count": len(worker._pending),
+        "pending_count": snap["pending_count"],
         "tr_enabled": bool(cfg.get("tr_enabled")),
         "tr_url": cfg.get("tr_url"),
         "tr_connected": bool(worker.tr_state.get("connected")),
         "tr_error": worker.tr_state.get("error") or "",
         "tr_completed": worker.tr_state.get("completed") or 0,
-        "tr_unmatched": [
-            v
-            for v in list((worker.tr_state.get("missing") or {}).values())[:10]
-            if isinstance(v, dict)
-        ],
+        "tr_unmatched": snap["tr_unmatched"],
         "tr_last_poll": time.strftime(
             "%m-%d %H:%M:%S", time.localtime(float(worker.tr_state.get("last_poll") or 0))
         )
@@ -268,8 +274,8 @@ def api_status() -> Dict[str, Any]:
         else "",
         "last_error": worker.last_error,
         "last_results": worker.last_results,
-        "file_total": len(worker.state.get("files") or {}),
-        "last_cleanup_count": worker.state.get("last_cleanup_count") or 0,
+        "file_total": snap["file_total"],
+        "last_cleanup_count": snap["last_cleanup_count"],
         "notify_gate": notify_gate_info(),
         "risk": {
             "remain": int(worker._risk_remain()),
@@ -277,15 +283,9 @@ def api_status() -> Dict[str, Any]:
             "last": worker.risk_state.get("last") or "",
         },
         "tr_remove": {
-            "pending": len(worker._tr_remove_queue),
+            "pending": len(tr_remove_list),
             "removed": int(worker.tr_state.get("removed") or 0),
-            "next": min(
-                (
-                    f"{v.get('name')}（{max(0, int(float(v.get('due') or 0) - time.time()))} 秒后）"
-                    for v in worker._tr_remove_queue.values()
-                ),
-                default="",
-            ),
+            "next": next_remove,
         },
     }
 
@@ -341,7 +341,7 @@ def api_run(force: bool = Query(True)) -> Dict[str, Any]:
     if not client.is_authorized():
         raise HTTPException(status_code=400, detail="115 未授权，请先扫码登录")
     logger.info(f"手动触发扫描（跳过静置={bool(force)}）")
-    results = worker.run_once(skip_stable=not bool(force), source="manual")
+    results = worker.run_once(skip_stable=bool(force), source="manual")
     return {"ok": True, "count": len(results), "results": results}
 
 

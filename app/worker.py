@@ -53,6 +53,8 @@ class Worker:
         self.state: Dict[str, Any] = load_state()
         self.state.setdefault("files", {})
         self._lock = threading.Lock()
+        self._run_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
         # 网盘目录 cid 缓存：net_path -> cid（每轮扫描开始时清空）
         self._cid_cache: Dict[str, str] = {}
         # 文件系统事件：等待处理的路径 -> 最后一次事件时间
@@ -125,6 +127,7 @@ class Worker:
     def _risk_ready(self) -> bool:
         """每轮开始时检查：还在冷却就跳过这一轮，避免继续撞风控"""
         if self._risk_remain() <= 0:
+            self._risk_logged = False
             return True
         if not getattr(self, "_risk_logged", False):
             remain = int(self._risk_remain())
@@ -208,20 +211,23 @@ class Worker:
         """
         if not self._backlog or self.running_scan:
             return
+        if not self._risk_ready():
+            return
         # 两批之间也留出间隔，别把限流绕过去了
         gap = max(3, min(30, int(cfg.get("upload_delay_sec") or 0)))
         if time.time() - float(self._backlog_at or 0) < gap:
             return
         # 按来源分组：TR 触发的继续按 tr 处理，种子进度才不会漏
         groups: Dict[str, Dict[str, List[Path]]] = {}
-        for task_id, item in self._backlog.items():
-            paths = list((item or {}).get("paths", {}).values())
-            if not paths:
-                continue
-            src = str((item or {}).get("source") or "backlog")
-            groups.setdefault(src, {})[task_id] = paths
-        self._backlog = {}
-        self._backlog_at = time.time()
+        with self._lock:
+            for task_id, item in self._backlog.items():
+                paths = list((item or {}).get("paths", {}).values())
+                if not paths:
+                    continue
+                src = str((item or {}).get("source") or "backlog")
+                groups.setdefault(src, {})[task_id] = paths
+            self._backlog = {}
+            self._backlog_at = time.time()
         if not groups:
             return
         for src, buckets in groups.items():
@@ -412,9 +418,10 @@ class Worker:
                     if self._watch_stop.is_set():
                         break
                     now = time.time()
-                    for _change, raw in changes:
-                        self._pending[str(raw)] = now
-                        self._pending_sig.pop(str(raw), None)
+                    with self._pending_lock:
+                        for _change, raw in changes:
+                            self._pending[str(raw)] = now
+                            self._pending_sig.pop(str(raw), None)
                     self.event_state["last_event_at"] = now
                     self.event_state["count"] = int(self.event_state.get("count") or 0) + 1
             except Exception as err:
@@ -440,36 +447,42 @@ class Worker:
         if self._watch_stop:
             self._watch_stop.set()
         self._watch_thread = None
-        self._pending.clear()
-        self._pending_sig.clear()
+        with self._pending_lock:
+            self._pending.clear()
+            self._pending_sig.clear()
 
     def _flush_events(self, cfg: Dict[str, Any]) -> None:
         """
         把"事件已经过去 stable_seconds、且文件大小/修改时间连续两次一致"的文件挑出来处理，
         只处理这些文件，不做全盘 walk
         """
-        if not self._pending:
+        with self._pending_lock:
+            pending_items = list(self._pending.items())
+        if not pending_items:
             return
         settle = max(2, int(cfg.get("stable_seconds") or 0))
         now = time.time()
         ready: List[Path] = []
-        for raw, stamp in list(self._pending.items()):
+        for raw, stamp in pending_items:
             if now - float(stamp) < settle:
                 continue
             path = Path(raw)
             if path.is_dir():
                 # 某些实现只上报目录变化：把目录里的文件补进来（不递归，子目录自己会报事件）
-                self._pending.pop(raw, None)
+                with self._pending_lock:
+                    self._pending.pop(raw, None)
                 try:
                     for child in path.iterdir():
                         if child.is_file() and self._acceptable(child, cfg):
-                            self._pending.setdefault(str(child), now)
+                            with self._pending_lock:
+                                self._pending.setdefault(str(child), now)
                 except Exception:
                     pass
                 continue
             if not path.exists() or not path.is_file():
-                self._pending.pop(raw, None)
-                self._pending_sig.pop(raw, None)
+                with self._pending_lock:
+                    self._pending.pop(raw, None)
+                    self._pending_sig.pop(raw, None)
                 continue
             try:
                 stat = path.stat()
@@ -477,12 +490,13 @@ class Worker:
             except Exception:
                 continue
             # 大小/时间还在变 → 继续等（重置计时）
-            if self._pending_sig.get(raw) != sig:
-                self._pending_sig[raw] = sig
-                self._pending[raw] = now
-                continue
-            self._pending.pop(raw, None)
-            self._pending_sig.pop(raw, None)
+            with self._pending_lock:
+                if self._pending_sig.get(raw) != sig:
+                    self._pending_sig[raw] = sig
+                    self._pending[raw] = now
+                    continue
+                self._pending.pop(raw, None)
+                self._pending_sig.pop(raw, None)
             if self._acceptable(path, cfg):
                 ready.append(path)
         if not ready:
@@ -509,9 +523,10 @@ class Worker:
         event_files: Optional[Dict[str, List[Path]]] = None,
         source: str = "daily",
     ) -> List[Dict[str, Any]]:
-        if self.running_scan:
-            return []
-        self.running_scan = True
+        with self._run_lock:
+            if self.running_scan:
+                return []
+            self.running_scan = True
         if event_files is None:
             self._cid_cache = {}   # 全量扫描才刷新目录缓存
         results: List[Dict[str, Any]] = []
@@ -527,13 +542,23 @@ class Worker:
                 return []
 
             # 风控冷却期：整轮跳过，别继续撞 115。
-            # 事件触发的文件已经被 _flush_events 从 _pending 弹出，必须放回去，否则会丢
+            # 事件触发放回 _pending；TR/续跑/重试等放回 _backlog 保留原 source
             if not self._risk_ready():
                 if event_files:
-                    now = time.time()
-                    for paths in event_files.values():
-                        for p in paths:
-                            self._pending[p.as_posix()] = now
+                    if source == "event":
+                        now = time.time()
+                        with self._pending_lock:
+                            for paths in event_files.values():
+                                for p in paths:
+                                    self._pending[p.as_posix()] = now
+                    else:
+                        with self._lock:
+                            for tid, paths in event_files.items():
+                                bucket = self._backlog.setdefault(
+                                    tid, {"paths": {}, "source": source}
+                                )
+                                for p in paths:
+                                    bucket["paths"][p.as_posix()] = p
                 return []
 
             max_files = max(1, min(500, int(cfg.get("max_files_per_run") or 10)))
@@ -565,14 +590,23 @@ class Worker:
                 else:
                     candidates = self._list_candidates(watch, cfg, task)
 
-                # 没轮到的事件文件放回 _pending，下一轮继续；全量扫描的文件本来就会再扫到
+                # 没轮到的事件文件放回队列，下一轮继续；全量扫描的文件本来就会再扫到
                 def requeue(paths: List[Path]) -> None:
                     nonlocal skipped
                     skipped += len(paths)
-                    if event_files is not None:
-                        now = time.time()
-                        for p in paths:
-                            self._pending[p.as_posix()] = now
+                    if event_files is not None and paths:
+                        if source == "event":
+                            now = time.time()
+                            with self._pending_lock:
+                                for p in paths:
+                                    self._pending[p.as_posix()] = now
+                        else:
+                            with self._lock:
+                                bucket = self._backlog.setdefault(
+                                    task_id, {"paths": {}, "source": source}
+                                )
+                                for p in paths:
+                                    bucket["paths"][p.as_posix()] = p
 
                 if self._risk_remain() > 0:
                     requeue(candidates)
@@ -588,11 +622,12 @@ class Worker:
                     if processed >= max_files:
                         rest = candidates[candidates.index(path):]
                         skipped += len(rest)
-                        bucket = self._backlog.setdefault(
-                            task_id, {"paths": {}, "source": source}
-                        )
-                        for p in rest:
-                            bucket["paths"][p.as_posix()] = p
+                        with self._lock:
+                            bucket = self._backlog.setdefault(
+                                task_id, {"paths": {}, "source": source}
+                            )
+                            for p in rest:
+                                bucket["paths"][p.as_posix()] = p
                         break
                     # 相邻文件之间强制间隔，降低 115 的请求速率
                     if processed > 0 and delay > 0:
@@ -699,24 +734,27 @@ class Worker:
         if not skip_stable and stable and time.time() - mtime < stable:
             return None
 
-        # 网盘已有同名文件
+        # 网盘已有同名文件（校验文件大小一致才视为已传，避免同名不同文件误删本地源文件）
         try:
-            if self.client.find_file(target_cid, path.name):
-                record["status"] = "done"
-                record["done_at"] = time.time()
-                record["note"] = "网盘已有同名文件"
-                deleted = self._finish_local(path, cfg, task)
-                return {
-                    "file": rel_posix,
-                    "task": task.get("name") or "",
-                    "source": source,
-                    "status": "成功",
-                    "size": fmt_size(size),
-                    "local_deleted": deleted,
-                    "note": "网盘已有同名文件，"
-                    + ("已删除源文件" if deleted else "保留源文件"),
-                }
-        except U115Error:
+            existing = self.client.find_file(target_cid, path.name)
+            if existing:
+                remote_size = existing.get("fs")
+                if remote_size is None or int(remote_size) == size:
+                    record["status"] = "done"
+                    record["done_at"] = time.time()
+                    record["note"] = "网盘已有同名文件"
+                    deleted = self._finish_local(path, cfg, task)
+                    return {
+                        "file": rel_posix,
+                        "task": task.get("name") or "",
+                        "source": source,
+                        "status": "成功",
+                        "size": fmt_size(size),
+                        "local_deleted": deleted,
+                        "note": "网盘已有同名文件，"
+                        + ("已删除源文件" if deleted else "保留源文件"),
+                    }
+        except (U115Error, ValueError, TypeError):
             pass
 
         sha1 = record.get("sha1")
@@ -978,7 +1016,13 @@ class Worker:
             if task and self._already_done(path, watch, task):
                 continue
             result.append(path)
-        result.sort(key=lambda p: p.stat().st_mtime)
+        def _safe_mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        result.sort(key=_safe_mtime)
         return result
 
     @staticmethod
@@ -1370,6 +1414,35 @@ class Worker:
                 )[:2000]
                 self.state["files"] = dict(keep)
             save_state(self.state)
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            backlog_count = sum(
+                len((v or {}).get("paths", {})) for v in (self._backlog or {}).values()
+            )
+            files_map = self.state.get("files") or {}
+            file_total = len(files_map)
+            held_count = sum(1 for v in files_map.values() if (v or {}).get("status") == "held")
+            last_daily_scan = self.state.get("last_daily_scan") or ""
+            last_cleanup_count = self.state.get("last_cleanup_count") or 0
+            tr_unmatched = [
+                dict(v)
+                for v in list((self.tr_state.get("missing") or {}).values())[:10]
+                if isinstance(v, dict)
+            ]
+            tr_remove_list = [dict(v) for v in (self._tr_remove_queue or {}).values() if isinstance(v, dict)]
+        with self._pending_lock:
+            pending_count = len(self._pending)
+        return {
+            "backlog_count": backlog_count,
+            "held_count": held_count,
+            "file_total": file_total,
+            "last_daily_scan": last_daily_scan,
+            "last_cleanup_count": last_cleanup_count,
+            "tr_unmatched": tr_unmatched,
+            "tr_remove_list": tr_remove_list,
+            "pending_count": pending_count,
+        }
 
     def reset_records(self) -> None:
         self.state["files"] = {}

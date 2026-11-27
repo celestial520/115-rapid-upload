@@ -41,17 +41,24 @@ class U115RiskError(U115Error):
 
 class U115Client:
     def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": _UA,
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-            }
-        )
+        self._local = threading.local()
         self._token_lock = threading.Lock()
         self._qr_state: Dict[str, Any] = {}
         self._token: Dict[str, Any] = load_token()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(
+                {
+                    "User-Agent": _UA,
+                    "Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }
+            )
+            self._local.session = sess
+        return sess
 
     # ---------------------------------------------------------------- 授权状态
 
@@ -84,10 +91,7 @@ class U115Client:
                 token = {**new_token, "refresh_time": int(time.time())}
                 self._token = token
                 save_token(token)
-            access = token.get("access_token")
-            if access:
-                self.session.headers.update({"Authorization": f"Bearer {access}"})
-            return access
+            return token.get("access_token")
 
     def _refresh(self, refresh_token: str) -> Optional[Dict[str, Any]]:
         try:
@@ -201,10 +205,16 @@ class U115Client:
         accepted_codes: Tuple[int, ...] = (0, 20004),
         timeout: int = 30,
     ) -> Optional[Dict[str, Any]]:
-        if not self.access_token():
+        access = self.access_token()
+        if not access:
             raise U115Error("115 未授权，请先在网页里扫码登录")
-        resp = self.session.request(
-            method, f"{API_BASE}{endpoint}", params=params, data=data, timeout=timeout
+        resp = self._get_session().request(
+            method,
+            f"{API_BASE}{endpoint}",
+            params=params,
+            data=data,
+            headers={"Authorization": f"Bearer {access}"},
+            timeout=timeout,
         )
         if resp.status_code == 429:
             raise U115RiskError("115 接口限流（429），触发风控")
@@ -213,11 +223,8 @@ class U115Client:
         try:
             resp.raise_for_status()
         except Exception as err:
-            # 115 的风控也可能以其它 4xx 出现，统一当风控处理，让 worker 冷却
             if 400 <= getattr(resp, "status_code", 0) < 500:
-                raise U115RiskError(
-                    f"115 接口返回 HTTP {resp.status_code}（疑似风控）：{err}"
-                )
+                raise U115Error(f"115 接口返回 HTTP {resp.status_code}：{err}")
             raise
         payload = resp.json()
         if payload.get("code") not in accepted_codes:
@@ -499,7 +506,8 @@ class U115Client:
                     uploaded += len(chunk)
                     if progress:
                         try:
-                            progress(int(uploaded * 100 / size))
+                            pct = int(uploaded * 100 / size) if size > 0 else 100
+                            progress(pct)
                         except Exception:
                             pass
                     if number % 10 == 0:
