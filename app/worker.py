@@ -170,9 +170,9 @@ class Worker:
                         if getattr(self, "_map_sig", None) != map_sig:
                             self._map_sig = map_sig
                             self._clear_stale_missing()
-                    if cfg.get("watch_events_enabled", True):
+                    if not self.running_scan and cfg.get("watch_events_enabled", True):
                         self._flush_events(cfg)
-                    if self._forced:
+                    if not self.running_scan and self._forced:
                         with self._forced_lock:
                             snapshot = self._forced
                             snapshot_src = self._forced_src
@@ -250,7 +250,9 @@ class Worker:
 
         # 找出到点的 held 记录，按任务分桶（key 形如 task_id|相对路径）
         buckets: Dict[str, List[Path]] = {}
-        for key, record in (self.state.get("files") or {}).items():
+        with self._lock:
+            files_items = list((self.state.get("files") or {}).items())
+        for key, record in files_items:
             record = record or {}
             if record.get("status") != "held":
                 continue
@@ -271,6 +273,8 @@ class Worker:
             except OSError:
                 continue
 
+        if self.running_scan or not self._risk_ready():
+            return
         self.state["last_held_retry"] = now
         self._persist()
         if not buckets:
@@ -368,6 +372,8 @@ class Worker:
         if self.state.get("last_daily_scan") == today_key:
             return
         if (now.hour, now.minute) < parsed:
+            return
+        if self.running_scan or not self._risk_ready():
             return
         self.state["last_daily_scan"] = today_key
         self._persist()
@@ -525,6 +531,20 @@ class Worker:
     ) -> List[Dict[str, Any]]:
         with self._run_lock:
             if self.running_scan:
+                if event_files:
+                    if source == "event":
+                        now = time.time()
+                        with self._pending_lock:
+                            for paths in event_files.values():
+                                for p in paths:
+                                    self._pending[p.as_posix()] = now
+                    else:
+                        with self._lock:
+                            for tid, paths in event_files.items():
+                                bucket = self._backlog.setdefault(tid, {"paths": {}, "source": source})
+                                for p in paths:
+                                    bucket["paths"][p.as_posix()] = p
+                            self._backlog_at = time.time()
                 return []
             self.running_scan = True
         if event_files is None:
@@ -559,6 +579,7 @@ class Worker:
                                 )
                                 for p in paths:
                                     bucket["paths"][p.as_posix()] = p
+                        self._backlog_at = time.time()
                 return []
 
             max_files = max(1, min(500, int(cfg.get("max_files_per_run") or 10)))
@@ -607,20 +628,21 @@ class Worker:
                                 )
                                 for p in paths:
                                     bucket["paths"][p.as_posix()] = p
+                            self._backlog_at = time.time()
 
                 if self._risk_remain() > 0:
                     requeue(candidates)
                     continue
 
-                for path in candidates:
+                for idx, path in enumerate(candidates):
                     if self._stop.is_set():
                         if event_files is not None:
-                            requeue([p for p in candidates if p != path])
+                            requeue(candidates[idx:])
                         break
                     # 每轮上限：超出的进续跑队列，主循环会接着处理，
                     # 不然要等到明天的定时扫描才继续（190 个文件能拖半个月）
                     if processed >= max_files:
-                        rest = candidates[candidates.index(path):]
+                        rest = candidates[idx:]
                         skipped += len(rest)
                         with self._lock:
                             bucket = self._backlog.setdefault(
@@ -628,12 +650,13 @@ class Worker:
                             )
                             for p in rest:
                                 bucket["paths"][p.as_posix()] = p
+                            self._backlog_at = time.time()
                         break
                     # 相邻文件之间强制间隔，降低 115 的请求速率
                     if processed > 0 and delay > 0:
                         self._stop.wait(delay)
                         if self._stop.is_set():
-                            requeue(candidates[candidates.index(path):])
+                            requeue(candidates[idx:])
                             break
                     try:
                         item = self._process(
@@ -643,7 +666,7 @@ class Worker:
                     except U115RiskError as err:
                         self._enter_risk_cooldown(str(err))
                         # 当前这个文件也没传成功，和后面的一起放回队列
-                        requeue(candidates[candidates.index(path):])
+                        requeue(candidates[idx:])
                         break
                     except Exception as err:
                         item = {
@@ -662,9 +685,11 @@ class Worker:
                         self._log_item(task, item)
                         results.append(item)
                         # 种子里的这个文件处理完了，累计进度（整种子齐了才排删除）
-                        if item.get("status") == "成功" and source == "tr":
+                        if item.get("status") == "成功" and path.as_posix() in self._tr_file_hash:
                             self._mark_tr_file_done(path, item)
                     self._persist()
+                elif source == "tr" and path.as_posix() in self._tr_file_hash:
+                    self._mark_tr_file_done(path, {"local_deleted": not path.exists()})
 
             if skipped:
                 logger.info(
@@ -1280,7 +1305,7 @@ class Worker:
                         self._tr_file_hash[item.as_posix()] = torrent_hash
             self._tr_progress[torrent_hash] = {
                 "name": name,
-                "total": len(files),
+                "total": sum(len(v) for v in buckets.values()),
                 "done": 0,
             }
             missing.pop(torrent_hash, None)
@@ -1458,7 +1483,9 @@ class Worker:
             for t in (cfg.get("tasks") or [])
             if isinstance(t, dict)
         }
-        for key, value in (self.state.get("files") or {}).items():
+        with self._lock:
+            files_items = list((self.state.get("files") or {}).items())
+        for key, value in files_items:
             value = value or {}
             last_try = float(value.get("last_try") or 0)
             done_at = float(value.get("done_at") or 0)
