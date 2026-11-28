@@ -28,7 +28,7 @@ TEMPLATE = BASE_DIR / "templates" / "index.html"
 LOGIN_TEMPLATE = BASE_DIR / "templates" / "login.html"
 
 # 版本号：页面右上角会显示，用来确认容器是否真的更新了
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 
 load_settings()
 auth = Auth()
@@ -523,6 +523,6 @@ def api_115_dirs(path: str = Query("/")) -> Dict[str, Any]:
     dirs = [
         {"name": item.get("fn"), "path": (path.rstrip("/") + "/" + str(item.get("fn")))}
         for item in items
-        if item.get("fc") == "0"
+        if str(item.get("fc")) == "0"
     ]
     return {"path": path, "dirs": dirs}
