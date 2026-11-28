@@ -1,6 +1,7 @@
 """
 通知：企业微信应用消息 + CMS 增量同步
 """
+import hashlib
 import json
 import threading
 import time
@@ -29,7 +30,7 @@ _gate: Optional[Dict[str, Any]] = None
 
 
 def _gate_blank() -> Dict[str, Any]:
-    return {"last": 0.0, "pending": False, "last_error": ""}
+    return {"last": 0.0, "pending": False, "last_error": "", "error_at": 0.0}
 
 
 def _gate_load() -> Dict[str, Any]:
@@ -44,6 +45,7 @@ def _gate_load() -> Dict[str, Any]:
                 state["last"] = float(raw.get("last") or 0)
                 state["pending"] = bool(raw.get("pending"))
                 state["last_error"] = str(raw.get("last_error") or "")
+            state["error_at"] = float(raw.get("error_at") or 0)
         except Exception as err:
             logger.warning(f"[CMS] 读取节流状态失败，按未触发处理：{err}")
     _gate = state
@@ -104,8 +106,12 @@ def request_cms() -> Optional[str]:
             # 发送失败：保留 pending，到点后再试一次，别丢掉这次整理
             item["pending"] = True
         item["last_error"] = err or ""
+        item["error_at"] = time.time()
         _gate_save()
-    return err
+        else:
+            item["error_at"] = 0.0
+            _gate_save()
+            return err
 
 
 def flush_pending() -> List[str]:
@@ -114,6 +120,8 @@ def flush_pending() -> List[str]:
     with _gate_lock:
         item = _gate_load()
         if not item["pending"] or (cooldown > 0 and time.time() - item["last"] < cooldown):
+            return []
+            if cooldown == 0 and time.time() - item.get("error_at", 0.0) < 60:
             return []
     logger.info("[CMS] 间隔已到，补发之前合并的通知")
     err = request_cms()
@@ -195,7 +203,7 @@ def send_wecom(title: str, content: str, require_enabled: bool = True) -> Option
 
 def _wecom_access_token(corpid: str, secret: str) -> Optional[str]:
     now = time.time()
-    cache_key = f"{corpid}|{_wecom_base()}"
+    cache_key = f"{corpid}|{hashlib.sha1(secret.encode('utf-8')).hexdigest()[:8]}|{_wecom_base()}"
     if (
         _wecom_token_cache.get("token")
         and _wecom_token_cache.get("key") == cache_key
