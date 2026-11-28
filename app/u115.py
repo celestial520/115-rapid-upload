@@ -9,6 +9,7 @@
 之后所有接口都带 Authorization: Bearer access_token，快过期时用 refresh_token 续期。
 """
 import base64
+import json
 import hashlib
 import secrets
 import threading
@@ -88,7 +89,7 @@ class U115Client:
                 new_token = self._refresh(refresh_token)
                 if not new_token:
                     return None
-                token = {**new_token, "refresh_time": int(time.time())}
+                token = {**token, **new_token, "refresh_time": int(time.time())}
                 self._token = token
                 save_token(token)
             return token.get("access_token")
@@ -103,10 +104,10 @@ class U115Client:
             )
             data = resp.json()
         except Exception as err:
-            print(f"[115] 刷新 token 异常：{err}")
+            logger.warning(f"[115] 刷新 token 异常：{err}")
             return None
         if data.get("code") != 0:
-            print(f"[115] 刷新 token 失败：{data.get('message')}")
+            logger.warning(f"[115] 刷新 token 失败：{data.get('message')}")
             return None
         return data.get("data")
 
@@ -269,7 +270,7 @@ class U115Client:
         for name in segments:
             found = None
             for item in self.list_dir(cid):
-                if item.get("fc") == "0" and item.get("fn") == name:
+                if str(item.get("fc")) == "0" and item.get("fn") == name:
                     found = str(item.get("fid"))
                     break
             if found:
@@ -292,7 +293,7 @@ class U115Client:
 
     def find_file(self, cid: str, name: str) -> Optional[Dict[str, Any]]:
         for item in self.list_dir(cid):
-            if item.get("fc") == "1" and item.get("fn") == name:
+            if str(item.get("fc")) == "1" and item.get("fn") == name:
                 return item
         return None
 
@@ -411,6 +412,8 @@ class U115Client:
                 "POST", "/open/upload/init", data=init_data,
                 accepted_codes=(0, 20004, 700, 701),
             )
+        except U115RiskError:
+            raise
         except U115Error as err:
             return False, f"初始化上传失败：{err}"
         data = (payload or {}).get("data") or {}
@@ -426,11 +429,16 @@ class U115Client:
                         "sign_val": sign_val,
                     }
                 )
-                payload = self.request(
-                    "POST", "/open/upload/init", data=init_data,
-                    accepted_codes=(0, 20004, 700, 701),
-                )
-                data = (payload or {}).get("data") or {}
+                try:
+                  payload = self.request(
+                        "POST", "/open/upload/init", data=init_data,
+                        accepted_codes=(0, 20004, 700, 701),
+                    )
+                except U115RiskError:
+                    raise
+                except U115Error as err:
+                    return False, f"二次认证失败：{err}"
+                  data = (payload or {}).get("data") or {}
 
         if data.get("status") == 2:
             return True, "秒传成功"
@@ -444,6 +452,8 @@ class U115Client:
         # 上传凭证
         try:
             token = (self.request("GET", "/open/upload/get_token") or {}).get("data") or {}
+        except U115RiskError:
+              raise
         except U115Error as err:
             return False, f"获取上传凭证失败：{err}"
         endpoint = token.get("endpoint")
@@ -481,9 +491,9 @@ class U115Client:
         )
         if not callback_main:
             return False, "回调参数为空"
-        cb_b64 = base64.b64encode(str(callback_main).encode("utf-8")).decode()
+        cb_b64 = base64.b64encode((json.dumps(callback_main, ensure_ascii=False) if isinstance(callback_main, dict) else str(callback_main)).encode("utf-8")).decode()
         cbv_b64 = (
-            base64.b64encode(str(callback_var).encode("utf-8")).decode()
+            base64.b64encode((json.dumps(callback_var, ensure_ascii=False) if isinstance(callback_var, dict) else str(callback_var)).encode("utf-8")).decode()
             if callback_var
             else None
         )
