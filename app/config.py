@@ -325,3 +325,7 @@ def load_token() -> Dict[str, Any]:
 def save_token(token: Dict[str, Any]) -> None:
     with _lock:
         _atomic_write(TOKEN_FILE, token)
+        try:
+            TOKEN_FILE.chmod(0o600)
+        except Exception:
+            pass

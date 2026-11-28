@@ -28,7 +28,7 @@ TEMPLATE = BASE_DIR / "templates" / "index.html"
 LOGIN_TEMPLATE = BASE_DIR / "templates" / "login.html"
 
 # 版本号：页面右上角会显示，用来确认容器是否真的更新了
-APP_VERSION = "1.8"
+APP_VERSION = "1.9"
 
 load_settings()
 auth = Auth()
@@ -516,7 +516,9 @@ def api_115_dirs(path: str = Query("/")) -> Dict[str, Any]:
     if not client.is_authorized():
         raise HTTPException(status_code=400, detail="115 未授权")
     try:
-        cid = client.ensure_dir(path)
+        cid = client.resolve_dir(path)
+        if cid is None:
+            raise HTTPException(status_code=400, detail=f"网盘目录不存在：{path}")
         items = client.list_dir(cid)
     except U115Error as err:
         raise HTTPException(status_code=400, detail=str(err))

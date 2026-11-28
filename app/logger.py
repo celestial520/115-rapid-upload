@@ -6,6 +6,7 @@
 import logging
 import logging.handlers
 import sys
+from collections import deque
 
 from .config import DATA_DIR
 
@@ -62,14 +63,15 @@ def tail(lines: int = 200, keyword: str = "") -> str:
     """
     读日志末尾几行（keyword 非空时按关键字过滤）
     """
+    buf = deque(maxlen=max(1, lines))
+    kw = keyword.lower() if keyword else ""
     try:
         if not LOG_FILE.exists():
             return ""
         with LOG_FILE.open("r", encoding="utf-8", errors="ignore") as handle:
-            data = handle.readlines()
+            for line in handle:
+                if not kw or kw in line.lower():
+                    buf.append(line)
     except Exception as err:
         return f"读取日志失败：{err}"
-    if keyword:
-        data = [line for line in data if keyword.lower() in line.lower()]
-    data = data[-max(1, lines):]
-    return "".join(data)
+    return "".join(buf)

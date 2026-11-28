@@ -44,8 +44,21 @@ class U115Client:
     def __init__(self):
         self._local = threading.local()
         self._token_lock = threading.Lock()
+        self._qr_lock = threading.Lock()
         self._qr_state: Dict[str, Any] = {}
         self._token: Dict[str, Any] = load_token()
+
+    @staticmethod
+    def _parse_json(resp, context: str) -> Dict[str, Any]:
+        try:
+            data = resp.json()
+        except Exception as err:
+            raise U115Error(
+                f"{context}返回非 JSON 数据（HTTP {getattr(resp, 'status_code', '?')}）"
+            ) from err
+        if not isinstance(data, dict):
+            raise U115Error(f"{context}返回数据格式异常")
+        return data
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._local, "session", None)
@@ -64,14 +77,17 @@ class U115Client:
     # ---------------------------------------------------------------- 授权状态
 
     def token_info(self) -> Dict[str, Any]:
-        return self._token or {}
+        with self._token_lock:
+            return dict(self._token or {})
 
     def is_authorized(self) -> bool:
-        return bool((self._token or {}).get("refresh_token"))
+        with self._token_lock:
+            return bool((self._token or {}).get("refresh_token"))
 
     def logout(self) -> None:
-        self._token = {}
-        save_token({})
+        with self._token_lock:
+            self._token = {}
+            save_token({})
 
     def access_token(self) -> Optional[str]:
         """
@@ -87,7 +103,7 @@ class U115Client:
             # 提前 5 分钟续期
             if expires_in and refresh_time + expires_in - 300 < int(time.time()):
                 new_token = self._refresh(refresh_token)
-                if not new_token:
+                if not isinstance(new_token, dict) or not new_token.get("access_token"):
                     return None
                 token = {**token, **new_token, "refresh_time": int(time.time())}
                 self._token = token
@@ -132,24 +148,26 @@ class U115Client:
             timeout=20,
             headers={"User-Agent": _UA},
         )
-        data = resp.json()
+        data = self._parse_json(resp, "115 获取二维码")
         if data.get("code") != 0:
             raise U115Error(data.get("message") or "获取二维码失败")
         payload = data.get("data") or {}
-        self._qr_state = {
-            "uid": payload.get("uid"),
-            "time": payload.get("time"),
-            "sign": payload.get("sign"),
-            "code_verifier": verifier,
-            "created": time.time(),
-        }
+        with self._qr_lock:
+            self._qr_state = {
+                "uid": payload.get("uid"),
+                "time": payload.get("time"),
+                "sign": payload.get("sign"),
+                "code_verifier": verifier,
+                "created": time.time(),
+            }
         return {"qrcode": payload.get("qrcode"), "uid": payload.get("uid")}
 
     def qr_status(self) -> Dict[str, Any]:
         """
         查询扫码状态：0=待扫码 1=已扫码待确认 2=已确认 其余=过期/取消
         """
-        state = self._qr_state or {}
+        with self._qr_lock:
+            state = dict(self._qr_state or {})
         if not state.get("uid"):
             raise U115Error("请先获取二维码")
         try:
@@ -169,16 +187,18 @@ class U115Client:
             return {"status": 0, "msg": "等待扫码…"}
         except Exception as err:
             raise U115Error(f"查询扫码状态失败：{err}")
-        data = resp.json()
+        data = self._parse_json(resp, "115 查询扫码状态")
         if data.get("code") != 0 or not data.get("data"):
             raise U115Error(data.get("message") or "查询状态失败")
         status = int(data["data"].get("status") or 0)
         msg = data["data"].get("msg") or ""
         if status == 2:
             token = self._device_code_to_token(state)
-            self._token = {**token, "refresh_time": int(time.time())}
-            save_token(self._token)
-            self._qr_state = {}
+            with self._token_lock:
+                self._token = {**token, "refresh_time": int(time.time())}
+                save_token(self._token)
+            with self._qr_lock:
+                self._qr_state = {}
             return {"status": 2, "msg": "授权成功"}
         return {"status": status, "msg": msg}
 
@@ -189,7 +209,7 @@ class U115Client:
             timeout=20,
             headers={"User-Agent": _UA},
         )
-        data = resp.json()
+        data = self._parse_json(resp, "115 换取 token")
         if data.get("code") != 0:
             raise U115Error(data.get("message") or "换取 token 失败")
         return data.get("data") or {}
@@ -227,7 +247,7 @@ class U115Client:
             if 400 <= getattr(resp, "status_code", 0) < 500:
                 raise U115Error(f"115 接口返回 HTTP {resp.status_code}：{err}")
             raise
-        payload = resp.json()
+        payload = self._parse_json(resp, f"115 接口 {endpoint}")
         if payload.get("code") not in accepted_codes:
             # 业务码里的风控（405 / 429 / 常见"操作频繁"文案）
             code = payload.get("code")
@@ -255,11 +275,30 @@ class U115Client:
                 },
             )
             chunk = (payload or {}).get("data") or []
+            if not isinstance(chunk, list):
+                break
             items.extend(chunk)
             if len(chunk) < 1000:
                 break
             offset += len(chunk)
         return items
+
+    def resolve_dir(self, path: str) -> Optional[str]:
+        """
+        只读解析目录 CID（不创建不存在的目录）
+        """
+        segments = [s for s in str(path or "/").split("/") if s]
+        cid = "0"
+        for name in segments:
+            found = None
+            for item in self.list_dir(cid):
+                if str(item.get("fc")) == "0" and item.get("fn") == name:
+                    found = str(item.get("fid"))
+                    break
+            if not found:
+                return None
+            cid = found
+        return cid
 
     def ensure_dir(self, path: str) -> str:
         """
@@ -347,6 +386,7 @@ class U115Client:
                     accepted_codes=(0, 20004, 700, 701),
                 )
                 data = (payload or {}).get("data") or {}
+                code = data.get("code")
 
         status = data.get("status")
         if status == 2:
@@ -430,15 +470,17 @@ class U115Client:
                     }
                 )
                 try:
-                  payload = self.request(
-                        "POST", "/open/upload/init", data=init_data,
+                    payload = self.request(
+                        "POST",
+                        "/open/upload/init",
+                        data=init_data,
                         accepted_codes=(0, 20004, 700, 701),
                     )
                 except U115RiskError:
                     raise
                 except U115Error as err:
                     return False, f"二次认证失败：{err}"
-                  data = (payload or {}).get("data") or {}
+                data = (payload or {}).get("data") or {}
 
         if data.get("status") == 2:
             return True, "秒传成功"
@@ -453,7 +495,7 @@ class U115Client:
         try:
             token = (self.request("GET", "/open/upload/get_token") or {}).get("data") or {}
         except U115RiskError:
-              raise
+            raise
         except U115Error as err:
             return False, f"获取上传凭证失败：{err}"
         endpoint = token.get("endpoint")
@@ -480,6 +522,8 @@ class U115Client:
             ).get("data") or {}
             if resume.get("callback"):
                 callback = resume["callback"]
+        except U115RiskError:
+            raise
         except Exception:
             pass
 
@@ -500,30 +544,30 @@ class U115Client:
 
         part_size = self._part_size(size)
         logger.info(f"[115] 开始真实上传：{name}（{size} 字节，分片 {part_size} 字节）")
-        uploader = OssMultipart(endpoint, bucket_name, ak, sk, sts)
         try:
-            upload_id = uploader.init_multipart(object_name)
-            parts: List[Tuple[int, str]] = []
-            number = 1
-            uploaded = 0
-            with open(path, "rb") as handle:
-                while True:
-                    chunk = handle.read(part_size)
-                    if not chunk:
-                        break
-                    etag = uploader.upload_part(object_name, upload_id, number, chunk)
-                    parts.append((number, etag))
-                    uploaded += len(chunk)
-                    if progress:
-                        try:
-                            pct = int(uploaded * 100 / size) if size > 0 else 100
-                            progress(pct)
-                        except Exception:
-                            pass
-                    if number % 10 == 0:
-                        logger.info(f"[115] {name} 已上传 {uploaded}/{size} 字节")
-                    number += 1
-            result = uploader.complete(object_name, upload_id, parts, cb_b64, cbv_b64)
+            with OssMultipart(endpoint, bucket_name, ak, sk, sts) as uploader:
+                upload_id = uploader.init_multipart(object_name)
+                parts: List[Tuple[int, str]] = []
+                number = 1
+                uploaded = 0
+                with open(path, "rb") as handle:
+                    while True:
+                        chunk = handle.read(part_size)
+                        if not chunk:
+                            break
+                        etag = uploader.upload_part(object_name, upload_id, number, chunk)
+                        parts.append((number, etag))
+                        uploaded += len(chunk)
+                        if progress:
+                            try:
+                                pct = int(uploaded * 100 / size) if size > 0 else 100
+                                progress(pct)
+                            except Exception:
+                                pass
+                        if number % 10 == 0:
+                            logger.info(f"[115] {name} 已上传 {uploaded}/{size} 字节")
+                        number += 1
+                result = uploader.complete(object_name, upload_id, parts, cb_b64, cbv_b64)
         except OssError as err:
             logger.error(f"[115] 真实上传失败：{name} - {err}")
             return False, str(err)

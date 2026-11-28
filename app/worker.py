@@ -20,6 +20,7 @@ logger = get_logger()
 
 CHUNK = 4 * 1024 * 1024
 PREID_SIZE = 128 * 1024 * 1024
+CID_CACHE_TTL = 600
 
 
 def fmt_size(size: int) -> str:
@@ -55,8 +56,9 @@ class Worker:
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()
         self._pending_lock = threading.Lock()
-        # 网盘目录 cid 缓存：net_path -> cid（每轮扫描开始时清空）
-        self._cid_cache: Dict[str, str] = {}
+        self._tr_lock = threading.Lock()
+        # 网盘目录 cid 缓存：net_path -> (cid, cached_at)
+        self._cid_cache: Dict[str, Tuple[str, float]] = {}
         # 文件系统事件：等待处理的路径 -> 最后一次事件时间
         self._pending: Dict[str, float] = {}
         self._pending_sig: Dict[str, Tuple[int, int]] = {}
@@ -94,10 +96,10 @@ class Worker:
         self._tr_progress: Dict[str, Any] = {}
         # 文件路径 -> 所属种子 hash（判断"整个种子传完"用）
         self._tr_file_hash: Dict[str, str] = {}
-        # 因每轮限额没跑完的文件：task_id -> {"paths": {路径: Path}, "source": 来源}
+        # 因每轮限额没跑完的文件：task_id -> {posix_path: (Path, source)}
         # 主循环会接着消化，而不是等到第二天的定时扫描。
-        # 记下来源很重要——TR 触发的要保留 source="tr"，否则种子进度和自动移除会漏
-        self._backlog: Dict[str, Dict[str, Any]] = {}
+        # 按文件各自保留来源，避免 TR/daily/retry 混入同一任务时丢失 source
+        self._backlog: Dict[str, Dict[str, Tuple[Path, str]]] = {}
         self._backlog_at: float = 0.0
         # 115 风控冷却：命中 429/405 后暂停上传，到点自动恢复（落盘，重启不清零）
         self.risk_state: Dict[str, Any] = dict(self.state.get("risk") or {})
@@ -115,10 +117,11 @@ class Worker:
         """命中风控：按配置暂停一段时间，期间的触发不丢，只是延后"""
         cfg = get_settings()
         minutes = max(0, min(1440, int(cfg.get("risk_cooldown_min") or 0)))
-        self.risk_state["until"] = time.time() + minutes * 60
-        self.risk_state["count"] = int(self.risk_state.get("count") or 0) + 1
-        self.risk_state["last"] = time.strftime("%m-%d %H:%M:%S")
-        self.state["risk"] = self.risk_state
+        with self._lock:
+            self.risk_state["until"] = time.time() + minutes * 60
+            self.risk_state["count"] = int(self.risk_state.get("count") or 0) + 1
+            self.risk_state["last"] = time.strftime("%m-%d %H:%M:%S")
+            self.state["risk"] = self.risk_state
         self._persist()
         logger.warning(
             f"[worker] 触发 115 风控，暂停上传 {minutes} 分钟：{message}"
@@ -204,6 +207,15 @@ class Worker:
         if self.tr_state.get("missing"):
             self.tr_state["missing"] = {}
 
+    def _enqueue_backlog(self, task_id: str, paths: List[Path], source: str) -> None:
+        if not paths:
+            return
+        with self._lock:
+            bucket = self._backlog.setdefault(task_id, {})
+            for p in paths:
+                bucket[p.as_posix()] = (p, source)
+            self._backlog_at = time.time()
+
     def _maybe_continue_backlog(self, cfg: Dict[str, Any]) -> None:
         """
         上一轮因为「每轮最多处理 N 个」没跑完的文件，这里接着消化。
@@ -217,15 +229,12 @@ class Worker:
         gap = max(3, min(30, int(cfg.get("upload_delay_sec") or 0)))
         if time.time() - float(self._backlog_at or 0) < gap:
             return
-        # 按来源分组：TR 触发的继续按 tr 处理，种子进度才不会漏
+        # 按文件各自来源分组：TR 触发的继续按 tr 处理，种子进度才不会漏
         groups: Dict[str, Dict[str, List[Path]]] = {}
         with self._lock:
-            for task_id, item in self._backlog.items():
-                paths = list((item or {}).get("paths", {}).values())
-                if not paths:
-                    continue
-                src = str((item or {}).get("source") or "backlog")
-                groups.setdefault(src, {})[task_id] = paths
+            for task_id, bucket in self._backlog.items():
+                for path_obj, src in (bucket or {}).values():
+                    groups.setdefault(src or "backlog", {}).setdefault(task_id, []).append(path_obj)
             self._backlog = {}
             self._backlog_at = time.time()
         if not groups:
@@ -275,7 +284,8 @@ class Worker:
 
         if self.running_scan or not self._risk_ready():
             return
-        self.state["last_held_retry"] = now
+        with self._lock:
+            self.state["last_held_retry"] = now
         self._persist()
         if not buckets:
             return
@@ -292,12 +302,13 @@ class Worker:
             return
         delay = max(0, min(86400, int(cfg.get("tr_remove_delay_sec") or 0)))
         name = str(progress.get("name") or "")
-        self._tr_remove_queue[torrent_hash] = {
-            "name": name,
-            "due": time.time() + delay,
-            "files": int(progress.get("total") or 0),
-        }
-        self.state["tr_remove"] = self._tr_remove_queue
+        with self._lock:
+            self._tr_remove_queue[torrent_hash] = {
+                "name": name,
+                "due": time.time() + delay,
+                "files": int(progress.get("total") or 0),
+            }
+            self.state["tr_remove"] = self._tr_remove_queue
         self._persist()
         logger.info(f"[worker] 种子已全部秒传并删除本地文件，{delay} 秒后从下载器移除：{name}")
 
@@ -306,46 +317,67 @@ class Worker:
         cfg = get_settings()
         if not cfg.get("tr_enabled") or not cfg.get("tr_remove_after_done"):
             return
-        if not self._tr_remove_queue:
-            return
         now = time.time()
-        for torrent_hash, info in list(self._tr_remove_queue.items()):
-            if float((info or {}).get("due") or 0) > now:
-                continue
-            name = str((info or {}).get("name") or torrent_hash[:8])
+        with self._lock:
+            if not self._tr_remove_queue:
+                return
+            due_items = [
+                (h, dict(info or {}))
+                for h, info in self._tr_remove_queue.items()
+                if float((info or {}).get("due") or 0) <= now
+            ]
+        if not due_items:
+            return
+        changed = False
+        for torrent_hash, info in due_items:
+            name = str(info.get("name") or torrent_hash[:8])
             data = self._tr_rpc(
                 "torrent-remove",
                 {"ids": [torrent_hash], "delete-local-data": False},
             )
             ok = bool(data) and str(data.get("result") or "") == "success"
-            if ok:
-                self._tr_remove_queue.pop(torrent_hash, None)
-                self.tr_state["removed"] = int(self.tr_state.get("removed") or 0) + 1
-                logger.info(f"[worker] 已从下载器移除种子：{name}")
-            else:
-                info["due"] = now + 60   # 失败 1 分钟后再试
-                logger.warning(f"[worker] 移除种子失败，1 分钟后再试：{name}")
-        self.state["tr_remove"] = self._tr_remove_queue
-        self._persist()
+            with self._lock:
+                if torrent_hash not in self._tr_remove_queue:
+                    continue
+                if ok:
+                    self._tr_remove_queue.pop(torrent_hash, None)
+                    self.tr_state["removed"] = int(self.tr_state.get("removed") or 0) + 1
+                    logger.info(f"[worker] 已从下载器移除种子：{name}")
+                else:
+                    self._tr_remove_queue[torrent_hash]["due"] = time.time() + 60   # 失败 1 分钟后再试
+                    logger.warning(f"[worker] 移除种子失败，1 分钟后再试：{name}")
+                self.state["tr_remove"] = self._tr_remove_queue
+                changed = True
+        if changed:
+            self._persist()
 
     def _mark_tr_file_done(self, path: Path, item: Dict[str, Any]) -> None:
         """某个种子里的一个文件处理完了：累计进度，全齐了就排进删除队列"""
         try:
-            torrent_hash = self._tr_file_hash.get(path.as_posix())
+            key = path.as_posix()
         except Exception:
             return
-        if not torrent_hash:
-            return
-        progress = self._tr_progress.get(torrent_hash)
-        if not progress:
-            return
-        progress["done"] = int(progress.get("done") or 0) + 1
-        # 有任何一个文件保留了源文件（要做种），就不动这个种子
-        if not item.get("local_deleted"):
-            progress["keep"] = True
-        if progress["done"] >= int(progress.get("total") or 0) and not progress.get("keep"):
-            self._tr_progress.pop(torrent_hash, None)
-            self._queue_torrent_removal(torrent_hash, progress)
+        to_queue: Optional[Tuple[str, Dict[str, Any]]] = None
+        with self._lock:
+            torrent_hash = self._tr_file_hash.pop(key, None)
+            if not torrent_hash:
+                return
+            progress = self._tr_progress.get(torrent_hash)
+            if not progress:
+                return
+            progress["done"] = int(progress.get("done") or 0) + 1
+            # 有任何一个文件保留了源文件（要做种），就不动这个种子
+            if not item.get("local_deleted"):
+                progress["keep"] = True
+            if progress["done"] >= int(progress.get("total") or 0):
+                self._tr_progress.pop(torrent_hash, None)
+                # 清理同种子可能残留的文件映射（例如保种未删的场景）
+                for k in [fp for fp, th in self._tr_file_hash.items() if th == torrent_hash]:
+                    self._tr_file_hash.pop(k, None)
+                if not progress.get("keep"):
+                    to_queue = (torrent_hash, dict(progress))
+        if to_queue:
+            self._queue_torrent_removal(to_queue[0], to_queue[1])
 
     def _flush_notifications(self) -> None:
         """CMS 有 5 分钟最小间隔；间隔内来的触发先攒着，这里每轮检查一次到点补发"""
@@ -375,7 +407,8 @@ class Worker:
             return
         if self.running_scan or not self._risk_ready():
             return
-        self.state["last_daily_scan"] = today_key
+        with self._lock:
+            self.state["last_daily_scan"] = today_key
         self._persist()
         logger.info(f"[worker] 每日定时扫描开始（{cfg.get('daily_scan_time')}）")
         results = self.run_once(source="daily")
@@ -417,7 +450,7 @@ class Worker:
                     *dirs,
                     watch_filter=None,      # 不过滤扩展名/隐藏文件，全部交给我们判断
                     stop_event=self._watch_stop,
-                    recursive=True,
+                    recursive=bool(cfg.get("recursive", True)),
                     debounce=1500,          # 合并短时间内的连续写事件
                     step=200,
                 ):
@@ -452,7 +485,10 @@ class Worker:
     def _stop_watcher(self) -> None:
         if self._watch_stop:
             self._watch_stop.set()
+        thread = self._watch_thread
         self._watch_thread = None
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2)
         with self._pending_lock:
             self._pending.clear()
             self._pending_sig.clear()
@@ -507,12 +543,16 @@ class Worker:
                 ready.append(path)
         if not ready:
             return
-        # 按任务分桶
+        # 按任务分桶（最长路径优先，非递归模式只认直属文件）
         buckets: Dict[str, List[Path]] = {}
+        recursive = bool(cfg.get("recursive", True))
+        tasks_ordered = self._enabled_tasks_by_specificity(cfg)
         for path in ready:
-            for task in self._enabled_tasks(cfg):
+            for task in tasks_ordered:
                 watch = Path(str(task.get("watch_dir"))).expanduser()
                 try:
+                    if not recursive and path.parent != watch:
+                        continue
                     if path.is_relative_to(watch):
                         buckets.setdefault(str(task.get("id") or "default"), []).append(path)
                         break
@@ -539,12 +579,8 @@ class Worker:
                                 for p in paths:
                                     self._pending[p.as_posix()] = now
                     else:
-                        with self._lock:
-                            for tid, paths in event_files.items():
-                                bucket = self._backlog.setdefault(tid, {"paths": {}, "source": source})
-                                for p in paths:
-                                    bucket["paths"][p.as_posix()] = p
-                            self._backlog_at = time.time()
+                        for tid, paths in event_files.items():
+                            self._enqueue_backlog(tid, paths, source)
                 return []
             self.running_scan = True
         if event_files is None:
@@ -572,16 +608,11 @@ class Worker:
                                 for p in paths:
                                     self._pending[p.as_posix()] = now
                     else:
-                        with self._lock:
-                            for tid, paths in event_files.items():
-                                bucket = self._backlog.setdefault(
-                                    tid, {"paths": {}, "source": source}
-                                )
-                                for p in paths:
-                                    bucket["paths"][p.as_posix()] = p
-                        self._backlog_at = time.time()
+                        for tid, paths in event_files.items():
+                            self._enqueue_backlog(tid, paths, source)
                 return []
 
+            self.last_error = ""
             max_files = max(1, min(500, int(cfg.get("max_files_per_run") or 10)))
             delay = max(0, min(300, int(cfg.get("upload_delay_sec") or 0)))
             processed = 0
@@ -596,8 +627,27 @@ class Worker:
                 if not watch.exists() or not watch.is_dir():
                     self.last_error = f"[{task.get('name')}] 监控目录不存在：{watch}"
                     continue
+
+                def requeue(paths: List[Path]) -> None:
+                    nonlocal skipped
+                    skipped += len(paths)
+                    if not paths:
+                        return
+                    if source == "event" and event_files is not None:
+                        now = time.time()
+                        with self._pending_lock:
+                            for p in paths:
+                                self._pending[p.as_posix()] = now
+                    else:
+                        self._enqueue_backlog(task_id, paths, source)
+
                 try:
                     cid = self.client.ensure_dir(str(task.get("target_dir") or "/"))
+                except U115RiskError as err:
+                    self._enter_risk_cooldown(str(err))
+                    if event_files is not None:
+                        requeue(list(event_files.get(task_id, [])))
+                    break
                 except U115Error as err:
                     self.last_error = f"[{task.get('name')}] 解析网盘目录失败：{err}"
                     continue
@@ -611,46 +661,20 @@ class Worker:
                 else:
                     candidates = self._list_candidates(watch, cfg, task)
 
-                # 没轮到的事件文件放回队列，下一轮继续；全量扫描的文件本来就会再扫到
-                def requeue(paths: List[Path]) -> None:
-                    nonlocal skipped
-                    skipped += len(paths)
-                    if event_files is not None and paths:
-                        if source == "event":
-                            now = time.time()
-                            with self._pending_lock:
-                                for p in paths:
-                                    self._pending[p.as_posix()] = now
-                        else:
-                            with self._lock:
-                                bucket = self._backlog.setdefault(
-                                    task_id, {"paths": {}, "source": source}
-                                )
-                                for p in paths:
-                                    bucket["paths"][p.as_posix()] = p
-                            self._backlog_at = time.time()
-
                 if self._risk_remain() > 0:
                     requeue(candidates)
                     continue
 
                 for idx, path in enumerate(candidates):
                     if self._stop.is_set():
-                        if event_files is not None:
-                            requeue(candidates[idx:])
+                        requeue(candidates[idx:])
                         break
                     # 每轮上限：超出的进续跑队列，主循环会接着处理，
                     # 不然要等到明天的定时扫描才继续（190 个文件能拖半个月）
                     if processed >= max_files:
                         rest = candidates[idx:]
                         skipped += len(rest)
-                        with self._lock:
-                            bucket = self._backlog.setdefault(
-                                task_id, {"paths": {}, "source": source}
-                            )
-                            for p in rest:
-                                bucket["paths"][p.as_posix()] = p
-                            self._backlog_at = time.time()
+                        self._enqueue_backlog(task_id, rest, source)
                         break
                     # 相邻文件之间强制间隔，降低 115 的请求速率
                     if processed > 0 and delay > 0:
@@ -658,6 +682,7 @@ class Worker:
                         if self._stop.is_set():
                             requeue(candidates[idx:])
                             break
+                    item = None
                     try:
                         item = self._process(
                             path, watch, cid, cfg, skip_stable, task, source
@@ -685,11 +710,12 @@ class Worker:
                         self._log_item(task, item)
                         results.append(item)
                         # 种子里的这个文件处理完了，累计进度（整种子齐了才排删除）
-                        if item.get("status") == "成功" and path.as_posix() in self._tr_file_hash:
+                        if item.get("status") == "成功":
                             self._mark_tr_file_done(path, item)
+                    elif skip_stable:
+                        # 已在其他通道标记完成的文件（如已在 done 中）也补齐种子进度
+                        self._mark_tr_file_done(path, {"local_deleted": not path.exists()})
                     self._persist()
-                elif source == "tr" and path.as_posix() in self._tr_file_hash:
-                    self._mark_tr_file_done(path, {"local_deleted": not path.exists()})
 
             if skipped:
                 logger.info(
@@ -697,10 +723,11 @@ class Worker:
                     + (f"（风控冷却剩余 {int(self._risk_remain())} 秒）" if self._risk_remain() > 0 else "")
                 )
 
-            self.last_run_at = time.time()
-            self.last_results = results[-50:]
-            self.state["last_run"] = self.last_run_at
-            self.state["last_results"] = self.last_results
+            with self._lock:
+                self.last_run_at = time.time()
+                self.last_results = results[-50:]
+                self.state["last_run"] = self.last_run_at
+                self.state["last_results"] = self.last_results
             self._persist()
 
             # 定时重试只报"这次终于成功了"的，否则每轮都发一条失败通知会刷屏
@@ -726,7 +753,10 @@ class Worker:
         source: str = "daily",
     ) -> Optional[Dict[str, Any]]:
         task = task or {}
-        stat = path.stat()
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
         size, mtime = int(stat.st_size), int(stat.st_mtime)
         task_id = str(task.get("id") or "default")
         rel_posix = path.relative_to(watch).as_posix()
@@ -736,6 +766,8 @@ class Worker:
         net_dir = self._net_dir_for(task, rel_posix)
         try:
             target_cid = self._ensure_sub_dir(cid, task.get("target_dir") or "/", net_dir)
+        except U115RiskError:
+            raise
         except Exception as err:
             return {
                 "file": rel_posix,
@@ -744,12 +776,12 @@ class Worker:
                 "size": fmt_size(size),
                 "note": f"创建网盘目录失败：{err}",
             }
-        files = self.state["files"]
-        record = files.get(key) or {}
-
-        if record.get("size") != size or record.get("mtime") != mtime:
-            record = {"size": size, "mtime": mtime, "first_seen": time.time(), "tries": 0}
-            files[key] = record
+        with self._lock:
+            files = self.state["files"]
+            record = files.get(key)
+            if not isinstance(record, dict) or record.get("size") != size or record.get("mtime") != mtime:
+                record = {"size": size, "mtime": mtime, "first_seen": time.time(), "tries": 0}
+                files[key] = record
 
         if record.get("status") == "done":
             return None
@@ -764,9 +796,11 @@ class Worker:
             existing = self.client.find_file(target_cid, path.name)
             if existing:
                 remote_size = existing.get("fs")
-                if remote_size is None or int(remote_size) == size:
+                if remote_size is not None and int(remote_size) == size:
+                    now = time.time()
                     record["status"] = "done"
-                    record["done_at"] = time.time()
+                    record["done_at"] = now
+                    record["last_try"] = now
                     record["note"] = "网盘已有同名文件"
                     deleted = self._finish_local(path, cfg, task)
                     return {
@@ -779,6 +813,8 @@ class Worker:
                         "note": "网盘已有同名文件，"
                         + ("已删除源文件" if deleted else "保留源文件"),
                     }
+        except U115RiskError:
+            raise
         except (U115Error, ValueError, TypeError):
             pass
 
@@ -791,14 +827,33 @@ class Worker:
         record["tries"] = int(record.get("tries") or 0) + 1
         record["source"] = source
 
-        ok, detail = self.client.rapid_upload(
-            target_cid,
-            path.name,
-            size,
-            sha1,
-            preid,
-            sign_resolver=lambda check: self._sign_value(path, check),
-        )
+        def _do_rapid(dir_cid: str) -> Tuple[bool, str]:
+            return self.client.rapid_upload(
+                dir_cid,
+                path.name,
+                size,
+                sha1,
+                preid,
+                sign_resolver=lambda check: self._sign_value(path, check),
+            )
+
+        try:
+            ok, detail = _do_rapid(target_cid)
+        except U115RiskError:
+            raise
+        except U115Error as err:
+            ok, detail = False, str(err)
+
+        # CMS 自动整理可能会删掉/移走云端待整理目录，使缓存 cid 失效；重建目录后重试一次
+        if not ok and "目录" in detail and "不存在" in detail:
+            self._invalidate_cid(net_dir)
+            try:
+                target_cid = self._ensure_sub_dir(cid, task.get("target_dir") or "/", net_dir)
+                ok, detail = _do_rapid(target_cid)
+            except U115RiskError:
+                raise
+            except U115Error as err:
+                ok, detail = False, str(err)
 
         if ok:
             record["status"] = "done"
@@ -907,18 +962,21 @@ class Worker:
             return base or "/"
         return f"{base}/{parent}" if base else f"/{parent}"
 
+    def _invalidate_cid(self, net_dir: str) -> None:
+        self._cid_cache.pop(net_dir, None)
+
     def _ensure_sub_dir(self, root_cid: str, base_dir: str, net_dir: str) -> str:
         """
-        解析/创建网盘子目录的 cid。网盘里已有同名目录就直接复用（天然是"合并"）
+        解析/创建网盘子目录的 cid（带 TTL 缓存）。网盘里已有同名目录就直接复用（天然是"合并"）
         """
         base = str(base_dir or "/").rstrip("/") or "/"
         if not net_dir or net_dir in ("/", base):
             return root_cid   # 就是任务根目录，直接用已有的 cid
         cached = self._cid_cache.get(net_dir)
-        if cached:
-            return cached
+        if cached and time.time() - cached[1] < CID_CACHE_TTL:
+            return cached[0]
         cid = self.client.ensure_dir(net_dir)
-        self._cid_cache[net_dir] = cid
+        self._cid_cache[net_dir] = (cid, time.time())
         return cid
 
     def _finish_local(
@@ -949,6 +1007,14 @@ class Worker:
             for t in tasks
             if isinstance(t, dict) and t.get("watch_dir") and t.get("enabled", True)
         ]
+
+    @classmethod
+    def _enabled_tasks_by_specificity(cls, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return sorted(
+            cls._enabled_tasks(cfg),
+            key=lambda t: len(Path(str(t.get("watch_dir"))).expanduser().as_posix()),
+            reverse=True,
+        )
 
     # 下载中的临时文件不碰（否则会把半截文件传上去）
     IGNORE_SUFFIX = (
@@ -1109,7 +1175,10 @@ class Worker:
     def _stop_poller(self) -> None:
         if self._poll_stop:
             self._poll_stop.set()
+        thread = self._poll_thread
         self._poll_thread = None
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2)
 
     def _tr_rpc(self, method: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
@@ -1118,7 +1187,8 @@ class Worker:
         cfg = get_settings()
         url = str(cfg.get("tr_url") or "").strip().rstrip("/")
         if not url:
-            self.tr_state["error"] = "未填写下载器地址"
+            with self._tr_lock:
+                self.tr_state["error"] = "未填写下载器地址"
             return None
         if not url.endswith("/transmission/rpc"):
             url += "/transmission/rpc"
@@ -1127,8 +1197,9 @@ class Worker:
         if user:
             auth = (user, str(cfg.get("tr_password") or ""))
         headers = {}
-        if self._tr_session:
-            headers["X-Transmission-Session-Id"] = self._tr_session
+        with self._tr_lock:
+            if self._tr_session:
+                headers["X-Transmission-Session-Id"] = self._tr_session
         payload = {"method": method, "arguments": arguments}
         for _ in range(2):
             try:
@@ -1136,23 +1207,29 @@ class Worker:
                     url, json=payload, headers=headers, auth=auth, timeout=15
                 )
             except Exception as err:
-                self.tr_state["connected"] = False
-                self.tr_state["error"] = f"连接失败：{err}"
+                with self._tr_lock:
+                    self.tr_state["connected"] = False
+                    self.tr_state["error"] = f"连接失败：{err}"
                 return None
             if resp.status_code == 409:
-                self._tr_session = resp.headers.get("X-Transmission-Session-Id", "")
-                headers["X-Transmission-Session-Id"] = self._tr_session
+                session_id = resp.headers.get("X-Transmission-Session-Id", "")
+                with self._tr_lock:
+                    self._tr_session = session_id
+                headers["X-Transmission-Session-Id"] = session_id
                 continue
             if resp.status_code == 401:
-                self.tr_state["connected"] = False
-                self.tr_state["error"] = "账号或密码错误（401）"
+                with self._tr_lock:
+                    self.tr_state["connected"] = False
+                    self.tr_state["error"] = "账号或密码错误（401）"
                 return None
             if resp.status_code != 200:
-                self.tr_state["connected"] = False
-                self.tr_state["error"] = f"HTTP {resp.status_code}"
+                with self._tr_lock:
+                    self.tr_state["connected"] = False
+                    self.tr_state["error"] = f"HTTP {resp.status_code}"
                 return None
-            self.tr_state["connected"] = True
-            self.tr_state["error"] = ""
+            with self._tr_lock:
+                self.tr_state["connected"] = True
+                self.tr_state["error"] = ""
             try:
                 return resp.json()
             except Exception:
@@ -1186,8 +1263,6 @@ class Worker:
         if not data:
             return
         torrents = ((data.get("arguments") or {}).get("torrents")) or []
-        done_map = self.state.setdefault("tr_done", {})
-        missing = self.tr_state.setdefault("missing", {})
 
         def _is_finished(torrent: Dict[str, Any]) -> bool:
             return (
@@ -1218,7 +1293,9 @@ class Worker:
                 continue
             if not _is_finished(torrent):
                 continue
-            if torrent_hash in done_map:
+            with self._lock:
+                already_done = torrent_hash in self.state.setdefault("tr_done", {})
+            if already_done:
                 continue
             if int(torrent.get("error") or 0) != 0:
                 continue
@@ -1236,49 +1313,56 @@ class Worker:
                     except OSError:
                         parent_ok = False
                 if parent_ok:
-                    stale = self.tr_state.setdefault("stale", {})
-                    if torrent_hash not in stale:
-                        stale[torrent_hash] = {
+                    queue_remove = False
+                    with self._lock:
+                        stale = self.tr_state.setdefault("stale", {})
+                        if torrent_hash not in stale:
+                            stale[torrent_hash] = {
+                                "name": name,
+                                "path": str(path),
+                                "at": time.strftime("%m-%d %H:%M"),
+                            }
+                            logger.info(
+                                f"[worker] 种子内容已不存在（文件被移走或已秒传删除），忽略：{name}"
+                            )
+                            queue_remove = bool(cfg.get("tr_remove_after_done"))
+                        self.tr_state.setdefault("missing", {}).pop(torrent_hash, None)
+                        self.state.setdefault("tr_done", {})[torrent_hash] = time.time()
+                    if queue_remove:
+                        self._queue_torrent_removal(
+                            torrent_hash, {"name": name, "total": 0}
+                        )
+                    else:
+                        self._persist()
+                    continue
+                with self._lock:
+                    missing = self.tr_state.setdefault("missing", {})
+                    if torrent_hash not in missing:
+                        missing[torrent_hash] = {
                             "name": name,
-                            "path": str(path),
+                            "path": str(path or ""),
+                            "reason": (
+                                f"找不到 {path}，它所在的上级目录也不存在，"
+                                "检查「路径映射」里「本容器路径」是否写对"
+                            ),
                             "at": time.strftime("%m-%d %H:%M"),
                         }
                         logger.info(
-                            f"[worker] 种子内容已不存在（文件被移走或已秒传删除），忽略：{name}"
+                            f"[worker] 下载已完成但路径映射指向的目录不存在：{name} -> {path}"
                         )
-                        # 开了自动清理就顺手把这个残留种子从下载器移除
-                        if cfg.get("tr_remove_after_done"):
-                            self._queue_torrent_removal(
-                                torrent_hash, {"name": name, "total": 0}
-                            )
-                    missing.pop(torrent_hash, None)
-                    done_map[torrent_hash] = time.time()
-                    self._persist()
-                    continue
-                if torrent_hash not in missing:
-                    missing[torrent_hash] = {
-                        "name": name,
-                        "path": str(path or ""),
-                        "reason": (
-                            f"找不到 {path}，它所在的上级目录也不存在，"
-                            "检查「路径映射」里「本容器路径」是否写对"
-                        ),
-                        "at": time.strftime("%m-%d %H:%M"),
-                    }
-                    logger.info(
-                        f"[worker] 下载已完成但路径映射指向的目录不存在：{name} -> {path}"
-                    )
                 continue
             files = self._files_from_torrent(path, cfg)
             if not files:
-                if torrent_hash not in missing:
-                    missing[torrent_hash] = {
-                        "name": name,
-                        "path": str(path),
-                        "reason": "目录里没有可处理的文件（可能全是临时文件）",
-                        "at": time.strftime("%m-%d %H:%M"),
-                    }
-                    logger.info(f"[worker] 下载已完成但目录里没有可处理的文件：{path}")
+                with self._lock:
+                    missing = self.tr_state.setdefault("missing", {})
+                    if torrent_hash not in missing:
+                        missing[torrent_hash] = {
+                            "name": name,
+                            "path": str(path),
+                            "reason": "目录里没有可处理的文件（可能全是临时文件）",
+                            "at": time.strftime("%m-%d %H:%M"),
+                        }
+                        logger.info(f"[worker] 下载已完成但目录里没有可处理的文件：{path}")
                 continue
             buckets: Dict[str, List[Path]] = {}
             for file_path in files:
@@ -1286,14 +1370,16 @@ class Worker:
                 if task_id:
                     buckets.setdefault(task_id, []).append(file_path)
             if not buckets:
-                if torrent_hash not in missing:
-                    missing[torrent_hash] = {
-                        "name": name,
-                        "path": str(path),
-                        "reason": "不在任何监控目录里，检查路径映射或加一条任务",
-                        "at": time.strftime("%m-%d %H:%M"),
-                    }
-                    logger.info(f"[worker] 下载完成，但不在任何监控目录里：{path}")
+                with self._lock:
+                    missing = self.tr_state.setdefault("missing", {})
+                    if torrent_hash not in missing:
+                        missing[torrent_hash] = {
+                            "name": name,
+                            "path": str(path),
+                            "reason": "不在任何监控目录里，检查路径映射或加一条任务",
+                            "at": time.strftime("%m-%d %H:%M"),
+                        }
+                        logger.info(f"[worker] 下载完成，但不在任何监控目录里：{path}")
                 continue
             with self._forced_lock:
                 for task_id, items in buckets.items():
@@ -1301,16 +1387,19 @@ class Worker:
                     for item in items:
                         self._forced[task_id][item.as_posix()] = item
                         self._forced_src[item.as_posix()] = "tr"
+            with self._lock:
+                for items in buckets.values():
+                    for item in items:
                         # 记住这个文件属于哪个种子，处理完才能判断"整种子是否都传完"
                         self._tr_file_hash[item.as_posix()] = torrent_hash
-            self._tr_progress[torrent_hash] = {
-                "name": name,
-                "total": sum(len(v) for v in buckets.values()),
-                "done": 0,
-            }
-            missing.pop(torrent_hash, None)
-            done_map[torrent_hash] = time.time()
-            self.tr_state["completed"] = int(self.tr_state.get("completed") or 0) + 1
+                self._tr_progress[torrent_hash] = {
+                    "name": name,
+                    "total": sum(len(v) for v in buckets.values()),
+                    "done": 0,
+                }
+                self.tr_state.setdefault("missing", {}).pop(torrent_hash, None)
+                self.state.setdefault("tr_done", {})[torrent_hash] = time.time()
+                self.tr_state["completed"] = int(self.tr_state.get("completed") or 0) + 1
             self._persist()
             logger.info(f"[worker] 下载完成，准备秒传：{name}（{len(files)} 个文件）")
 
@@ -1360,9 +1449,12 @@ class Worker:
             return []
 
     def _task_id_for(self, path: Path, cfg: Dict[str, Any]) -> Optional[str]:
-        for task in self._enabled_tasks(cfg):
+        recursive = bool(cfg.get("recursive", True))
+        for task in self._enabled_tasks_by_specificity(cfg):
             watch = Path(str(task.get("watch_dir"))).expanduser()
             try:
+                if not recursive and path.parent != watch:
+                    continue
                 if path.is_relative_to(watch):
                     return str(task.get("id") or "default")
             except Exception:
@@ -1384,8 +1476,9 @@ class Worker:
         if (now.hour, now.minute) < parsed:
             return
         removed = self.cleanup_empty_dirs()
-        self.state["last_cleanup_date"] = today_key
-        self.state["last_cleanup_count"] = len(removed)
+        with self._lock:
+            self.state["last_cleanup_date"] = today_key
+            self.state["last_cleanup_count"] = len(removed)
         self._persist()
         if removed:
             logger.info(f"[worker] 清理空目录 {len(removed)} 个")
@@ -1434,7 +1527,11 @@ class Worker:
             if len(files) > 2000:
                 keep = sorted(
                     files.items(),
-                    key=lambda kv: float((kv[1] or {}).get("last_try") or 0),
+                    key=lambda kv: max(
+                        float((kv[1] or {}).get("done_at") or 0),
+                        float((kv[1] or {}).get("last_try") or 0),
+                        float((kv[1] or {}).get("first_seen") or 0),
+                    ),
                     reverse=True,
                 )[:2000]
                 self.state["files"] = dict(keep)
@@ -1443,7 +1540,7 @@ class Worker:
     def status_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             backlog_count = sum(
-                len((v or {}).get("paths", {})) for v in (self._backlog or {}).values()
+                len(v or {}) for v in (self._backlog or {}).values()
             )
             files_map = self.state.get("files") or {}
             file_total = len(files_map)
@@ -1470,9 +1567,10 @@ class Worker:
         }
 
     def reset_records(self) -> None:
-        self.state["files"] = {}
-        self.state["last_results"] = []
-        self.last_results = []
+        with self._lock:
+            self.state["files"] = {}
+            self.state["last_results"] = []
+            self.last_results = []
         self._persist()
 
     def files_view(self) -> List[Dict[str, Any]]:

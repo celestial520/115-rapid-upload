@@ -305,7 +305,7 @@
       <div class="check"><input type="checkbox" id="tr_enabled"><label for="tr_enabled">启用（任务完成后立即触发，不用等扫描）</label></div>
       <label class="f"><span>地址</span><input type="text" id="tr_url" placeholder="http://192.168.1.10:9091"></label>
       <label class="f"><span>用户名</span><input type="text" id="tr_username" placeholder="留空表示没开认证"></label>
-      <label class="f"><span>密码</span><input type="password" id="tr_password" placeholder="留空则不修改"></label>
+      <label class="f"><span>密码</span><input type="password" id="tr_password" placeholder="保持 ****** 不修改，清空则清除"></label>
       <label class="f"><span>查询间隔（秒）</span><input type="number" id="tr_poll_sec">
         <span class="muted">只是问一下下载器状态，不碰硬盘，30 秒足够</span></label>
       <div class="check" style="grid-column:1/-1">
@@ -345,7 +345,7 @@
     <div class="grid">
       <div class="check"><input type="checkbox" id="wecom_enabled"><label for="wecom_enabled">启用企业微信通知</label></div>
       <label class="f"><span>企业 ID（corpid）</span><input type="text" id="wecom_corpid"></label>
-      <label class="f"><span>应用 Secret</span><input type="password" id="wecom_secret" placeholder="留空则不修改"></label>
+      <label class="f"><span>应用 Secret</span><input type="password" id="wecom_secret" placeholder="保持 ****** 不修改，清空则清除"></label>
       <label class="f"><span>应用 AgentId</span><input type="text" id="wecom_agentid"></label>
       <label class="f"><span>接收人（@all 或成员账号，多个用 | 分隔）</span><input type="text" id="wecom_touser"></label>
       <label class="f"><span>代理地址（可选）</span><input type="text" id="wecom_proxy" placeholder="http://proxy.example.com:8980">
@@ -485,7 +485,7 @@ async function api(path, opts={}){
   return data;
 }
 
-const SRC_LABELS = {'tr':'TR 完成','mp':'MP 整理','event':'文件变化','daily':'每日扫描','manual':'手动'};
+const SRC_LABELS = {'tr':'TR 完成','mp':'MP 整理','event':'文件变化','daily':'每日扫描','manual':'手动','retry':'定时重试','backlog':'排队续传'};
 function srcLabel(src){
   if(!src) return '-';
   return SRC_LABELS[src] || src;
@@ -494,7 +494,7 @@ function srcLabel(src){
 function fmtList(items){
   if(!items || !items.length) return '<div class="empty">暂无结果</div>';
   const rows = items.map(r =>
-    `<tr><td>${r.file||''}</td><td>${r.size||''}</td><td>${r.status||''}</td><td>${r.note||''}</td></tr>`
+    `<tr><td>${esc(r.file||'')}</td><td>${esc(r.size||'')}</td><td>${esc(r.status||'')}</td><td>${esc(r.note||'')}</td></tr>`
   ).join('');
   return `<div class="table-wrap"><table><thead><tr><th>文件</th><th>大小</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
@@ -596,6 +596,7 @@ async function refresh(){
 
     $('lastResults').innerHTML = '<div class="muted" style="margin-bottom:6px">最近一轮结果</div>' + fmtList(s.last_results);
     if(s.last_error) $('setErr').textContent = '最近错误：' + s.last_error;
+    else if($('setErr').textContent.startsWith('最近错误：')) $('setErr').textContent = '';
   }catch(e){ console.warn(e); }
 }
 
@@ -703,7 +704,7 @@ let pathMaps = [];
 
 function esc(v){
   return String(v === undefined || v === null ? '' : v)
-    .replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+    .replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/'/g,'&#39;');
 }
 
 function fmtWait(sec){
@@ -944,8 +945,10 @@ async function newQr(){
   }
 }
 async function pollQr(){
+  if(!$('qrModal').classList.contains('show')){ qrTimer = null; return; }
   try{
     const r = await api('/api/115/qrcode/status');
+    if(!$('qrModal').classList.contains('show')){ qrTimer = null; return; }
     if(r.status === 2){
       if(qrTimer) clearTimeout(qrTimer); qrTimer = null;
       $('qrTip').textContent = '授权成功！';
@@ -958,12 +961,13 @@ async function pollQr(){
       qrTimer = setTimeout(pollQr, 1500);
     }
   }catch(e){
+    if(!$('qrModal').classList.contains('show')){ qrTimer = null; return; }
     qrTimer = setTimeout(pollQr, 3000);
   }
 }
 $('btnQr').onclick = openQr;
 $('btnQrRefresh').onclick = newQr;
-$('btnQrClose').onclick = () => { $('qrModal').classList.remove('show'); if(qrTimer) clearInterval(qrTimer); };
+$('btnQrClose').onclick = () => { $('qrModal').classList.remove('show'); if(qrTimer){ clearTimeout(qrTimer); qrTimer = null; } };
 $('btnU115Logout').onclick = async () => {
   if(!confirm('退出 115 授权？退出后需要重新扫码。')) return;
   await api('/api/115/logout', {method:'POST'});
@@ -993,13 +997,13 @@ async function loadDir(path){
     const r = await api(url);
     const dirs = r.dirs || [];
     $('dirList').innerHTML = dirs.length
-      ? dirs.map(d => `<div data-p="${d.path}">📁 ${d.name}</div>`).join('')
+      ? dirs.map(d => `<div data-p="${esc(d.path)}">📁 ${esc(d.name)}</div>`).join('')
       : '<div class="muted" style="padding:10px 12px">这个目录下没有子文件夹</div>';
     $('dirList').querySelectorAll('[data-p]').forEach(el => {
       el.onclick = () => loadDir(el.dataset.p);
     });
   }catch(e){
-    $('dirList').innerHTML = `<div class="err" style="padding:10px 12px">${e.message}</div>`;
+    $('dirList').innerHTML = `<div class="err" style="padding:10px 12px">${esc(e.message)}</div>`;
   }
 }
 $('btnDirUp').onclick = () => {

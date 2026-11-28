@@ -13,6 +13,7 @@ from .config import DATA_DIR, _atomic_write, get_settings
 from .logger import get_logger
 
 _wecom_token_cache: Dict[str, Any] = {"token": "", "expire_at": 0}
+_wecom_token_lock = threading.Lock()
 
 
 DEFAULT_WECOM_BASE = "https://qyapi.weixin.qq.com"
@@ -45,7 +46,7 @@ def _gate_load() -> Dict[str, Any]:
                 state["last"] = float(raw.get("last") or 0)
                 state["pending"] = bool(raw.get("pending"))
                 state["last_error"] = str(raw.get("last_error") or "")
-            state["error_at"] = float(raw.get("error_at") or 0)
+                state["error_at"] = float(raw.get("error_at") or 0)
         except Exception as err:
             logger.warning(f"[CMS] 读取节流状态失败，按未触发处理：{err}")
     _gate = state
@@ -105,23 +106,26 @@ def request_cms() -> Optional[str]:
         if err:
             # 发送失败：保留 pending，到点后再试一次，别丢掉这次整理
             item["pending"] = True
-        item["last_error"] = err or ""
-        item["error_at"] = time.time()
-        _gate_save()
+            item["last_error"] = err
+            item["error_at"] = time.time()
         else:
+            item["last_error"] = ""
             item["error_at"] = 0.0
-            _gate_save()
-            return err
+        _gate_save()
+    return err
 
 
 def flush_pending() -> List[str]:
     """主循环每轮调一次：间隔到了就把攒下的 CMS 触发补发一次"""
     cooldown = notify_cooldown_seconds()
+    now = time.time()
     with _gate_lock:
         item = _gate_load()
-        if not item["pending"] or (cooldown > 0 and time.time() - item["last"] < cooldown):
+        if not item["pending"]:
             return []
-            if cooldown == 0 and time.time() - item.get("error_at", 0.0) < 60:
+        if cooldown > 0 and now - float(item.get("last") or 0) < cooldown:
+            return []
+        if cooldown == 0 and now - float(item.get("error_at") or 0) < 60:
             return []
     logger.info("[CMS] 间隔已到，补发之前合并的通知")
     err = request_cms()
@@ -131,19 +135,30 @@ def flush_pending() -> List[str]:
 def notify_gate_info() -> Dict[str, Any]:
     """给 /api/status 用：上次触发时间、是否还有待补发的触发"""
     cooldown = notify_cooldown_seconds()
+    now = time.time()
     with _gate_lock:
         item = _gate_load()
         last = float(item.get("last") or 0)
+        error_at = float(item.get("error_at") or 0)
+        if cooldown > 0:
+            wait_sec = max(0, int(last + cooldown - now))
+        elif item.get("pending") and error_at > 0:
+            wait_sec = max(0, int(error_at + 60 - now))
+        else:
+            wait_sec = 0
         return {
             "last": time.strftime("%m-%d %H:%M:%S", time.localtime(last)) if last else "",
             "pending": bool(item.get("pending")),
-            "wait_sec": max(0, int(last + cooldown - time.time())) if cooldown > 0 else 0,
+            "wait_sec": wait_sec,
             "error": item.get("last_error") or "",
         }
 
 
-def _truncate(text: str, limit: int = 1800) -> str:
-    return text if len(text) <= limit else text[: limit - 3] + "..."
+def _truncate(text: str, limit: int = 2000) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[: max(0, limit - 3)].decode("utf-8", errors="ignore") + "..."
 
 
 def _wecom_base() -> str:
@@ -171,11 +186,13 @@ def send_wecom(title: str, content: str, require_enabled: bool = True) -> Option
     touser = str(cfg.get("wecom_touser") or "@all").strip() or "@all"
     if not (corpid and secret and agentid):
         return "企业微信配置不完整（corpid / secret / agentid 必填）"
+    if not agentid.isdigit():
+        return "企业微信 AgentId 必须是数字"
 
     try:
-        token = _wecom_access_token(corpid, secret)
+        token, token_err = _wecom_fetch_token(corpid, secret)
         if not token:
-            return "获取企业微信 access_token 失败"
+            return token_err or "获取企业微信 access_token 失败"
         # 固定用纯文本：markdown 在企业微信 App 能看，但转发到微信会显示
         # "暂不支持此消息类型，请在企业微信中查看"，所以统一走 text
         payload = {
@@ -185,12 +202,20 @@ def send_wecom(title: str, content: str, require_enabled: bool = True) -> Option
             "safe": 0,
             "text": {"content": _truncate(f"{title}\n{content}")},
         }
-        resp = requests.post(
-            f"{_wecom_base()}/cgi-bin/message/send?access_token={token}",
-            json=payload,
-            timeout=20,
-        )
-        data = resp.json()
+        data: Dict[str, Any] = {}
+        for attempt in range(2):
+            resp = requests.post(
+                f"{_wecom_base()}/cgi-bin/message/send?access_token={token}",
+                json=payload,
+                timeout=20,
+            )
+            data = resp.json()
+            if data.get("errcode") in (40014, 42001) and attempt == 0:
+                token, token_err = _wecom_fetch_token(corpid, secret, force_refresh=True)
+                if not token:
+                    return token_err or "刷新企业微信 access_token 失败"
+                continue
+            break
         if data.get("errcode") not in (0, None):
             message = f"企业微信返回错误：{data.get('errcode')} {data.get('errmsg')}"
             logger.warning(f"[通知] 企业微信发送失败：{message}")
@@ -201,27 +226,41 @@ def send_wecom(title: str, content: str, require_enabled: bool = True) -> Option
         return f"企业微信发送异常：{err}"
 
 
-def _wecom_access_token(corpid: str, secret: str) -> Optional[str]:
+def _wecom_fetch_token(
+    corpid: str, secret: str, force_refresh: bool = False
+) -> tuple[Optional[str], Optional[str]]:
     now = time.time()
     cache_key = f"{corpid}|{hashlib.sha1(secret.encode('utf-8')).hexdigest()[:8]}|{_wecom_base()}"
-    if (
-        _wecom_token_cache.get("token")
-        and _wecom_token_cache.get("key") == cache_key
-        and _wecom_token_cache["expire_at"] > now
-    ):
-        return _wecom_token_cache["token"]
-    resp = requests.get(
-        f"{_wecom_base()}/cgi-bin/gettoken",
-        params={"corpid": corpid, "corpsecret": secret},
-        timeout=20,
-    )
-    data = resp.json()
-    token = data.get("access_token")
-    if not token:
-        return None
-    _wecom_token_cache["token"] = token
-    _wecom_token_cache["key"] = cache_key
-    _wecom_token_cache["expire_at"] = now + int(data.get("expires_in") or 7200) - 300
+    with _wecom_token_lock:
+        if (
+            not force_refresh
+            and _wecom_token_cache.get("token")
+            and _wecom_token_cache.get("key") == cache_key
+            and _wecom_token_cache["expire_at"] > now
+        ):
+            return _wecom_token_cache["token"], None
+        if force_refresh and _wecom_token_cache.get("key") == cache_key:
+            _wecom_token_cache["token"] = ""
+            _wecom_token_cache["expire_at"] = 0
+        resp = requests.get(
+            f"{_wecom_base()}/cgi-bin/gettoken",
+            params={"corpid": corpid, "corpsecret": secret},
+            timeout=20,
+        )
+        data = resp.json()
+        token = data.get("access_token")
+        if not token:
+            err_msg = f"获取企业微信 access_token 失败：{data.get('errcode')} {data.get('errmsg')}"
+            logger.warning(f"[通知] {err_msg}")
+            return None, err_msg
+        _wecom_token_cache["token"] = token
+        _wecom_token_cache["key"] = cache_key
+        _wecom_token_cache["expire_at"] = now + int(data.get("expires_in") or 7200) - 300
+        return token, None
+
+
+def _wecom_access_token(corpid: str, secret: str) -> Optional[str]:
+    token, _ = _wecom_fetch_token(corpid, secret)
     return token
 
 
@@ -249,10 +288,13 @@ def trigger_cms() -> Optional[str]:
             return message
         try:
             data = resp.json()
-            if isinstance(data, dict) and data.get("success") is False:
-                message = f"CMS 返回失败：{data.get('message') or data}"
-                logger.warning(f"[CMS] 通知失败：{message}")
-                return message
+            if isinstance(data, dict):
+                code = data.get("code")
+                bad_code = code is not None and str(code) not in ("0", "200")
+                if data.get("success") is False or bad_code:
+                    message = f"CMS 返回失败：{data.get('message') or data}"
+                    logger.warning(f"[CMS] 通知失败：{message}")
+                    return message
             logger.info(f"[CMS] 通知成功：{str(data)[:150]}")
         except Exception:
             logger.info(f"[CMS] 通知成功：{(resp.text or '')[:150]}")

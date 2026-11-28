@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import re
+import time
 from email.utils import formatdate
 from typing import List, Optional, Tuple
 from urllib.parse import quote
@@ -43,6 +44,15 @@ class OssMultipart:
         self.token = security_token
         self.timeout = timeout
         self.session = requests.Session()
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> "OssMultipart":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     # ---------------------------------------------------------------- URL
 
@@ -126,19 +136,37 @@ class OssMultipart:
         self, object_name: str, upload_id: str, part_number: int, data: bytes
     ) -> str:
         params = {"partNumber": str(part_number), "uploadId": upload_id}
-        headers = self._signed_headers(
-            "PUT", object_name, params, {"Content-Length": str(len(data))}
-        )
-        resp = self.session.put(
-            self._url(object_name, params),
-            headers=headers,
-            data=data,
-            timeout=self.timeout,
-        )
-        if resp.status_code != 200:
+        url = self._url(object_name, params)
+        last_err: Optional[Exception] = None
+        resp = None
+        for attempt in range(3):
+            headers = self._signed_headers(
+                "PUT", object_name, params, {"Content-Length": str(len(data))}
+            )
+            try:
+                resp = self.session.put(
+                    url,
+                    headers=headers,
+                    data=data,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as err:
+                last_err = err
+                resp = None
+                if attempt < 2:
+                    time.sleep(attempt + 1)
+                    continue
+                raise OssError(f"分片 {part_number} 上传异常：{err}") from err
+            if resp.status_code == 200:
+                break
+            if resp.status_code >= 500 and attempt < 2:
+                time.sleep(attempt + 1)
+                continue
             raise OssError(
                 f"分片 {part_number} 上传失败：HTTP {resp.status_code} {resp.text[:200]}"
             )
+        if resp is None or resp.status_code != 200:
+            raise OssError(f"分片 {part_number} 上传失败：{last_err or '未知错误'}")
         etag = resp.headers.get("ETag") or resp.headers.get("etag")
         if not etag:
             raise OssError(f"分片 {part_number} 未返回 ETag")
@@ -180,8 +208,18 @@ class OssMultipart:
             data=body,
             timeout=self.timeout,
         )
-        if resp.status_code not in (200, 203):
-            raise OssError(f"完成上传失败：HTTP {resp.status_code} {resp.text[:200]}")
+        if resp.status_code == 203:
+            try:
+                parsed = resp.json()
+            except Exception as err:
+                raise OssError(
+                    f"上传完成但 115 回调失败：HTTP 203 {(resp.text or '')[:200]}"
+                ) from err
+            if isinstance(parsed, dict) and parsed.get("state") is True:
+                return parsed
+            raise OssError(f"上传完成但 115 回调失败：HTTP 203 {str(parsed)[:200]}")
+        if resp.status_code != 200:
+            raise OssError(f"完成上传失败：HTTP {resp.status_code} {(resp.text or '')[:200]}")
         try:
             return resp.json()
         except Exception:

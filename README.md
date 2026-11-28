@@ -4,7 +4,7 @@
 
 自带 WebUI（默认端口 `9191`）：扫码授权、多目录监控、状态查看、日志排查全在网页里完成。
 
-当前版本 **v1.8**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
+当前版本 **v1.9**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
 
 ---
 
@@ -384,6 +384,16 @@ docker compose up -d --build
 备份迁移把 `/config` 整个拷走即可。
 
 ## 更新日志
+
+### v1.9
+- 修复 v1.8 在 `app/notify.py`、`app/u115.py`、`app/worker.py` 引入的语法/缩进错误
+- 修复 `app/oss.py` 遇到 OSS HTTP 203（115 回调失败返回 XML）时误判上传成功、导致本地文件被误删的高危问题，并增加分片上传重试与 Session 自动释放
+- 修复 `worker` 与 `u115` 多处误吞 `U115RiskError` 的问题；新增目录 CID 缓存 10 分钟 TTL 与「云端目录不存在」自愈重建
+- 修复 `_flush_torrent_removals` 在未到移除时间时每 2 秒写一次 `state.json` 的问题；统一 `_tr_file_hash` / `_tr_progress` / `state` 的线程锁与清理逻辑
+- 修复 `_backlog` 混桶丢失来源、以及全量扫描撞风控/中断时剩余文件未进续跑队列的问题；严格要求远端文件存在且 `fs` 大小一致才判定已存在
+- 修复企业微信消息按字符而非 UTF-8 字节截断、token 失效未重试、`gettoken` 错误不透出，以及 CMS 非 200 `code` 未判失败、冷却为 0 出错退避倒计时显示为 0 的问题
+- 修复浏览 115 目录时误创建空目录的问题（改为只读解析）；修复前端 `fmtList` / `loadDir` 未转义 XSS、扫码弹窗关闭后长轮询继续调度、以及登录页深色模式输入框白底白字的问题
+- 新增 `tests/test_app.py` 单元测试，并在 `Dockerfile` 与 GitHub Actions（`.github/workflows/docker.yml`）加入编译检查与测试门禁
 
 ### v1.8
 - 修复 `real_upload` 捕获 `U115Error` 时误吞子类 `U115RiskError`、以及二次认证请求未隔离风控异常的问题

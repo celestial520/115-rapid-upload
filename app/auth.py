@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from typing import Optional
 
@@ -25,18 +26,19 @@ DEFAULT_USER = "admin"
 DEFAULT_PASSWORD = "admin"
 
 
-def _hash(password: str, salt: bytes) -> str:
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, ITERATIONS)
+def _hash(password: str, salt: bytes, iterations: int = ITERATIONS) -> str:
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return base64.b64encode(digest).decode()
 
 
 class Auth:
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._data = None
 
     # ---------------------------------------------------------------- 读写
 
-    def _load(self) -> dict:
+    def _load_unlocked(self) -> dict:
         if self._data:
             return self._data
         if AUTH_FILE.exists():
@@ -48,10 +50,14 @@ class Auth:
             except Exception as err:
                 print(f"[auth] 读取账号文件失败，将重置为默认账号：{err}")
         # 首次运行 / 文件损坏 → 建默认账号
-        self._data = self._create(DEFAULT_USER, DEFAULT_PASSWORD)
+        self._data = self._create_unlocked(DEFAULT_USER, DEFAULT_PASSWORD)
         return self._data
 
-    def _create(self, username: str, password: str) -> dict:
+    def _load(self) -> dict:
+        with self._lock:
+            return dict(self._load_unlocked())
+
+    def _create_unlocked(self, username: str, password: str) -> dict:
         salt = secrets.token_bytes(16)
         data = {
             "username": username,
@@ -61,10 +67,10 @@ class Auth:
             "secret": secrets.token_hex(32),
             "updated_at": int(time.time()),
         }
-        self._save(data)
+        self._save_unlocked(data)
         return data
 
-    def _save(self, data: dict) -> None:
+    def _save_unlocked(self, data: dict) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = AUTH_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -80,35 +86,40 @@ class Auth:
     def username(self) -> str:
         return str(self._load().get("username") or DEFAULT_USER)
 
-    def verify(self, username: str, password: str) -> bool:
-        data = self._load()
+    @staticmethod
+    def _verify_data(data: dict, username: str, password: str) -> bool:
         if not username or username != data.get("username"):
             return False
         try:
             salt = base64.b64decode(data.get("salt") or "")
+            iterations = max(1, int(data.get("iterations") or ITERATIONS))
         except Exception:
             return False
-        return hmac.compare_digest(_hash(password, salt), data.get("hash") or "")
+        return hmac.compare_digest(_hash(password, salt, iterations), data.get("hash") or "")
+
+    def verify(self, username: str, password: str) -> bool:
+        return self._verify_data(self._load(), username, password)
 
     def change_password(self, old_password: str, new_password: str) -> Optional[str]:
         """
         返回 None 表示成功，否则返回错误说明
         """
-        data = self._load()
-        if not self.verify(data.get("username"), old_password):
-            return "当前密码不正确"
-        if not new_password or len(new_password) < 4:
-            return "新密码至少 4 位"
-        salt = secrets.token_bytes(16)
-        data = dict(data)
-        data["salt"] = base64.b64encode(salt).decode()
-        data["hash"] = _hash(new_password, salt)
-        data["iterations"] = ITERATIONS
-        # 换掉会话密钥 → 其他设备上已登录的会话立刻失效
-        data["secret"] = secrets.token_hex(32)
-        data["updated_at"] = int(time.time())
-        self._save(data)
-        return None
+        with self._lock:
+            data = self._load_unlocked()
+            if not self._verify_data(data, data.get("username") or "", old_password):
+                return "当前密码不正确"
+            if not new_password or len(new_password) < 4:
+                return "新密码至少 4 位"
+            salt = secrets.token_bytes(16)
+            data = dict(data)
+            data["salt"] = base64.b64encode(salt).decode()
+            data["hash"] = _hash(new_password, salt, ITERATIONS)
+            data["iterations"] = ITERATIONS
+            # 换掉会话密钥 → 其他设备上已登录的会话立刻失效
+            data["secret"] = secrets.token_hex(32)
+            data["updated_at"] = int(time.time())
+            self._save_unlocked(data)
+            return None
 
     # ---------------------------------------------------------------- 会话
 
