@@ -89,9 +89,9 @@ class U115Client:
             self._token = {}
             save_token({})
 
-    def access_token(self) -> Optional[str]:
+    def access_token(self, force_refresh: bool = False) -> Optional[str]:
         """
-        取 access_token，快过期时自动刷新
+        取 access_token，快过期或显式要求时自动刷新
         """
         with self._token_lock:
             token = self._token or {}
@@ -100,8 +100,8 @@ class U115Client:
                 return None
             expires_in = int(token.get("expires_in") or 0)
             refresh_time = int(token.get("refresh_time") or 0)
-            # 提前 5 分钟续期
-            if expires_in and refresh_time + expires_in - 300 < int(time.time()):
+            # 提前 5 分钟续期；或者收到 401/token 过期错误码时强制刷新
+            if force_refresh or (expires_in and refresh_time + expires_in - 300 < int(time.time())):
                 new_token = self._refresh(refresh_token)
                 if not isinstance(new_token, dict) or not new_token.get("access_token"):
                     return None
@@ -226,36 +226,42 @@ class U115Client:
         accepted_codes: Tuple[int, ...] = (0, 20004),
         timeout: int = 30,
     ) -> Optional[Dict[str, Any]]:
-        access = self.access_token()
-        if not access:
-            raise U115Error("115 未授权，请先在网页里扫码登录")
-        resp = self._get_session().request(
-            method,
-            f"{API_BASE}{endpoint}",
-            params=params,
-            data=data,
-            headers={"Authorization": f"Bearer {access}"},
-            timeout=timeout,
-        )
-        if resp.status_code == 429:
-            raise U115RiskError("115 接口限流（429），触发风控")
-        if resp.status_code == 405:
-            raise U115RiskError("115 返回 405（操作频繁/风控），需要暂停")
-        try:
-            resp.raise_for_status()
-        except Exception as err:
-            if 400 <= getattr(resp, "status_code", 0) < 500:
-                raise U115Error(f"115 接口返回 HTTP {resp.status_code}：{err}")
-            raise
-        payload = self._parse_json(resp, f"115 接口 {endpoint}")
-        if payload.get("code") not in accepted_codes:
-            # 业务码里的风控（405 / 429 / 常见"操作频繁"文案）
+        for attempt in range(2):
+            access = self.access_token(force_refresh=(attempt > 0))
+            if not access:
+                raise U115Error("115 未授权，请先在网页里扫码登录")
+            resp = self._get_session().request(
+                method,
+                f"{API_BASE}{endpoint}",
+                params=params,
+                data=data,
+                headers={"Authorization": f"Bearer {access}"},
+                timeout=timeout,
+            )
+            if resp.status_code == 401 and attempt == 0:
+                continue
+            if resp.status_code == 429:
+                raise U115RiskError("115 接口限流（429），触发风控")
+            if resp.status_code == 405:
+                raise U115RiskError("115 返回 405（操作频繁/风控），需要暂停")
+            try:
+                resp.raise_for_status()
+            except Exception as err:
+                if 400 <= getattr(resp, "status_code", 0) < 500:
+                    raise U115Error(f"115 接口返回 HTTP {resp.status_code}：{err}")
+                raise
+            payload = self._parse_json(resp, f"115 接口 {endpoint}")
             code = payload.get("code")
-            message = str(payload.get("message") or "")
-            if str(code) in ("405", "429") or "频繁" in message or "上限" in message:
-                raise U115RiskError(f"115 风控（code={code}）：{message}")
-            raise U115Error(message or f"接口 {endpoint} 返回异常")
-        return payload
+            if code in (40140125, 40140126) and attempt == 0:
+                continue
+            if code not in accepted_codes:
+                # 业务码里的风控（405 / 429 / 常见"操作频繁"文案）
+                message = str(payload.get("message") or "")
+                if str(code) in ("405", "429") or "频繁" in message or "上限" in message:
+                    raise U115RiskError(f"115 风控（code={code}）：{message}")
+                raise U115Error(message or f"接口 {endpoint} 返回异常")
+            return payload
+        raise U115Error(f"接口 {endpoint} 授权刷新失败")
 
     # ---------------------------------------------------------------- 目录
 

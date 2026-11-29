@@ -204,8 +204,9 @@ class Worker:
 
     def _clear_stale_missing(self) -> None:
         """下载器关闭后清掉残留的路径映射警告，避免页面上一直挂着历史错误"""
-        if self.tr_state.get("missing"):
-            self.tr_state["missing"] = {}
+        with self._lock:
+            if self.tr_state.get("missing"):
+                self.tr_state["missing"] = {}
 
     def _enqueue_backlog(self, task_id: str, paths: List[Path], source: str) -> None:
         if not paths:
@@ -621,12 +622,9 @@ class Worker:
 
             for task in tasks:
                 task_id = str(task.get("id") or "default")
-                if self._stop.is_set():
-                    break
-                watch = Path(str(task.get("watch_dir") or "")).expanduser()
-                if not watch.exists() or not watch.is_dir():
-                    self.last_error = f"[{task.get('name')}] 监控目录不存在：{watch}"
+                if event_files is not None and not event_files.get(task_id):
                     continue
+                watch = Path(str(task.get("watch_dir") or "")).expanduser()
 
                 def requeue(paths: List[Path]) -> None:
                     nonlocal skipped
@@ -641,13 +639,34 @@ class Worker:
                     else:
                         self._enqueue_backlog(task_id, paths, source)
 
+                if self._stop.is_set():
+                    if event_files is not None:
+                        requeue(list(event_files.get(task_id, [])))
+                    continue
+                if not watch.exists() or not watch.is_dir():
+                    self.last_error = f"[{task.get('name')}] 监控目录不存在：{watch}"
+                    continue
+
+                if self._risk_remain() > 0:
+                    pending_paths = (
+                        list(event_files.get(task_id, []))
+                        if event_files is not None
+                        else self._list_candidates(watch, cfg, task)
+                    )
+                    requeue(pending_paths)
+                    continue
+
                 try:
                     cid = self.client.ensure_dir(str(task.get("target_dir") or "/"))
                 except U115RiskError as err:
                     self._enter_risk_cooldown(str(err))
-                    if event_files is not None:
-                        requeue(list(event_files.get(task_id, [])))
-                    break
+                    pending_paths = (
+                        list(event_files.get(task_id, []))
+                        if event_files is not None
+                        else self._list_candidates(watch, cfg, task)
+                    )
+                    requeue(pending_paths)
+                    continue
                 except U115Error as err:
                     self.last_error = f"[{task.get('name')}] 解析网盘目录失败：{err}"
                     continue
@@ -660,10 +679,6 @@ class Worker:
                     ]
                 else:
                     candidates = self._list_candidates(watch, cfg, task)
-
-                if self._risk_remain() > 0:
-                    requeue(candidates)
-                    continue
 
                 for idx, path in enumerate(candidates):
                     if self._stop.is_set():
@@ -687,7 +702,6 @@ class Worker:
                         item = self._process(
                             path, watch, cid, cfg, skip_stable, task, source
                         )
-                        processed += 1
                     except U115RiskError as err:
                         self._enter_risk_cooldown(str(err))
                         # 当前这个文件也没传成功，和后面的一起放回队列
@@ -704,6 +718,7 @@ class Worker:
                         }
                         self.last_error = str(err)
                     if item:
+                        processed += 1
                         item.setdefault(
                             "cms", bool(task.get("cms_notify", True))
                         )
@@ -712,10 +727,10 @@ class Worker:
                         # 种子里的这个文件处理完了，累计进度（整种子齐了才排删除）
                         if item.get("status") == "成功":
                             self._mark_tr_file_done(path, item)
+                        self._persist()
                     elif skip_stable:
                         # 已在其他通道标记完成的文件（如已在 done 中）也补齐种子进度
                         self._mark_tr_file_done(path, {"local_deleted": not path.exists()})
-                    self._persist()
 
             if skipped:
                 logger.info(
@@ -782,8 +797,11 @@ class Worker:
             if not isinstance(record, dict) or record.get("size") != size or record.get("mtime") != mtime:
                 record = {"size": size, "mtime": mtime, "first_seen": time.time(), "tries": 0}
                 files[key] = record
+            already_done = record.get("status") == "done"
+            sha1 = record.get("sha1")
+            preid = record.get("preid")
 
-        if record.get("status") == "done":
+        if already_done:
             return None
 
         # 文件可能还在写入（下载器/文件事件触发时已知写完，跳过这个检查）
@@ -798,10 +816,11 @@ class Worker:
                 remote_size = existing.get("fs")
                 if remote_size is not None and int(remote_size) == size:
                     now = time.time()
-                    record["status"] = "done"
-                    record["done_at"] = now
-                    record["last_try"] = now
-                    record["note"] = "网盘已有同名文件"
+                    with self._lock:
+                        record["status"] = "done"
+                        record["done_at"] = now
+                        record["last_try"] = now
+                        record["note"] = "网盘已有同名文件"
                     deleted = self._finish_local(path, cfg, task)
                     return {
                         "file": rel_posix,
@@ -818,14 +837,13 @@ class Worker:
         except (U115Error, ValueError, TypeError):
             pass
 
-        sha1 = record.get("sha1")
-        preid = record.get("preid")
         if not sha1 or not preid:
             sha1, preid = self._hash_pair(path)
+        with self._lock:
             record["sha1"], record["preid"] = sha1, preid
-        record["last_try"] = time.time()
-        record["tries"] = int(record.get("tries") or 0) + 1
-        record["source"] = source
+            record["last_try"] = time.time()
+            record["tries"] = int(record.get("tries") or 0) + 1
+            record["source"] = source
 
         def _do_rapid(dir_cid: str) -> Tuple[bool, str]:
             return self.client.rapid_upload(
@@ -844,11 +862,13 @@ class Worker:
         except U115Error as err:
             ok, detail = False, str(err)
 
-        # CMS 自动整理可能会删掉/移走云端待整理目录，使缓存 cid 失效；重建目录后重试一次
+        # CMS 自动整理可能会删掉/移走云端待整理目录，使缓存 cid（含任务根目录）失效；重建目录后重试一次
         if not ok and "目录" in detail and "不存在" in detail:
             self._invalidate_cid(net_dir)
             try:
-                target_cid = self._ensure_sub_dir(cid, task.get("target_dir") or "/", net_dir)
+                target_cid = self.client.ensure_dir(net_dir)
+                if net_dir and net_dir != "/":
+                    self._cid_cache[net_dir] = (target_cid, time.time())
                 ok, detail = _do_rapid(target_cid)
             except U115RiskError:
                 raise
@@ -856,9 +876,10 @@ class Worker:
                 ok, detail = False, str(err)
 
         if ok:
-            record["status"] = "done"
-            record["done_at"] = time.time()
-            record["note"] = "秒传成功"
+            with self._lock:
+                record["status"] = "done"
+                record["done_at"] = time.time()
+                record["note"] = "秒传成功"
             deleted = self._finish_local(path, cfg, task)
             return {
                 "file": rel_posix,
@@ -878,9 +899,10 @@ class Worker:
                     target_cid, path.name, path, sha1, preid
                 )
                 if uploaded:
-                    record["status"] = "done"
-                    record["done_at"] = time.time()
-                    record["note"] = upload_detail
+                    with self._lock:
+                        record["status"] = "done"
+                        record["done_at"] = time.time()
+                        record["note"] = upload_detail
                     deleted = self._finish_local(path, cfg, task)
                     return {
                         "file": rel_posix,
@@ -893,8 +915,10 @@ class Worker:
                         if deleted
                         else "真实上传完成，保留源文件",
                     }
-                record["status"] = "held"
-                record["note"] = upload_detail
+                with self._lock:
+                    record["status"] = "held"
+                    record["note"] = upload_detail
+                    record["held_at"] = time.time()
                 logger.warning(f"[worker] {rel_posix} 真实上传失败：{upload_detail}")
                 return {
                     "file": rel_posix,
@@ -905,9 +929,10 @@ class Worker:
                     "note": f"真实上传失败：{upload_detail}",
                 }
 
-            record["status"] = "held"
-            record["note"] = detail
-            record["held_at"] = time.time()
+            with self._lock:
+                record["status"] = "held"
+                record["note"] = detail
+                record["held_at"] = time.time()
             retry_min = int(cfg.get("retry_check_min") or 0)
             when = (
                 f"{retry_min} 分钟后自动核实"
@@ -923,7 +948,8 @@ class Worker:
                 "note": f"暂不能秒传，{when}",
             }
 
-        record["note"] = detail
+        with self._lock:
+            record["note"] = detail
         return {
             "file": rel_posix,
             "task": task.get("name") or "",
@@ -1056,7 +1082,8 @@ class Worker:
         """
         文件是否属于"还没下完"的种子。是的话先跳过——等整个种子下完再一起秒传
         """
-        if not self._tr_incomplete:
+        incomplete = self._tr_incomplete
+        if not incomplete:
             return False
         # 下载器长时间连不上时，这份名单会过期，避免文件被永久跳过
         if time.time() - self._tr_incomplete_at > 1800:
@@ -1066,7 +1093,7 @@ class Worker:
             text = Path(path).as_posix()
         except Exception:
             return False
-        for prefix in self._tr_incomplete:
+        for prefix in incomplete:
             if text == prefix or text.startswith(prefix + "/"):
                 return True
         return False
@@ -1163,7 +1190,8 @@ class Worker:
                 try:
                     self._poll_transmission()
                 except Exception as err:
-                    self.tr_state["error"] = str(err)
+                    with self._tr_lock:
+                        self.tr_state["error"] = str(err)
                     logger.warning(f"[worker] 查询下载器出错：{err}")
                 interval = max(5, int(get_settings().get("tr_poll_sec") or 30))
                 self._poll_stop.wait(interval)
@@ -1259,7 +1287,8 @@ class Worker:
                 ]
             },
         )
-        self.tr_state["last_poll"] = time.time()
+        with self._tr_lock:
+            self.tr_state["last_poll"] = time.time()
         if not data:
             return
         torrents = ((data.get("arguments") or {}).get("torrents")) or []
@@ -1537,6 +1566,10 @@ class Worker:
                 self.state["files"] = dict(keep)
             save_state(self.state)
 
+    def tr_last_error(self) -> str:
+        with self._tr_lock:
+            return str(self.tr_state.get("error") or "")
+
     def status_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             backlog_count = sum(
@@ -1553,6 +1586,19 @@ class Worker:
                 if isinstance(v, dict)
             ]
             tr_remove_list = [dict(v) for v in (self._tr_remove_queue or {}).values() if isinstance(v, dict)]
+            tr_completed = int(self.tr_state.get("completed") or 0)
+            tr_removed = int(self.tr_state.get("removed") or 0)
+            risk_info = {
+                "remain": int(self._risk_remain()),
+                "count": int(self.risk_state.get("count") or 0),
+                "last": self.risk_state.get("last") or "",
+            }
+            last_run_at = float(self.last_run_at or 0)
+            last_results = list(self.last_results or [])
+        with self._tr_lock:
+            tr_connected = bool(self.tr_state.get("connected"))
+            tr_error = str(self.tr_state.get("error") or "")
+            tr_last_poll = float(self.tr_state.get("last_poll") or 0)
         with self._pending_lock:
             pending_count = len(self._pending)
         return {
@@ -1563,6 +1609,14 @@ class Worker:
             "last_cleanup_count": last_cleanup_count,
             "tr_unmatched": tr_unmatched,
             "tr_remove_list": tr_remove_list,
+            "tr_connected": tr_connected,
+            "tr_error": tr_error,
+            "tr_completed": tr_completed,
+            "tr_last_poll": tr_last_poll,
+            "tr_removed": tr_removed,
+            "risk": risk_info,
+            "last_run_at": last_run_at,
+            "last_results": last_results,
             "pending_count": pending_count,
         }
 

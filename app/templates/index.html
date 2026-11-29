@@ -758,33 +758,39 @@ function renderTasks(){
     btn.onclick = () => openDir(btn.dataset.kind, Number(btn.dataset.i));
   });
   box.querySelectorAll('.t-del').forEach(btn => {
-    btn.onclick = () => { tasks.splice(Number(btn.dataset.i), 1); renderTasks(); };
+    btn.onclick = () => {
+      syncTasksFromDom();
+      tasks.splice(Number(btn.dataset.i), 1);
+      renderTasks();
+    };
+  });
+}
+
+function syncTasksFromDom(){
+  const box = $('taskList');
+  if(!box) return;
+  const rows = box.querySelectorAll('.task-row');
+  if(!rows.length) return;
+  tasks = [...rows].map(row => {
+    const idx = Number(row.dataset.i);
+    const existing = (!Number.isNaN(idx) && tasks[idx]) ? tasks[idx] : {};
+    return {
+      id: existing.id || newTaskId(),
+      name: row.querySelector('.t-name').value.trim(),
+      watch_dir: row.querySelector('.t-watch').value.trim(),
+      target_dir: row.querySelector('.t-target').value.trim() || '/',
+      enabled: row.querySelector('.t-enabled').checked,
+      keep_source: row.querySelector('.t-keep').checked,
+      cms_notify: row.querySelector('.t-cms').checked,
+    };
   });
 }
 
 function readTasksFromDom(){
-  const rows = $('taskList').querySelectorAll('.task-row');
-  const out = [];
-  rows.forEach(row => {
-    const watch = row.querySelector('.t-watch').value.trim();
-    const target = row.querySelector('.t-target').value.trim() || '/';
-    const name = row.querySelector('.t-name').value.trim();
-    const enabled = row.querySelector('.t-enabled').checked;
-    const keep = row.querySelector('.t-keep').checked;
-    const cmsNotify = row.querySelector('.t-cms').checked;
-    if(!watch) return;   // 没填本地目录的行直接忽略
-    out.push({
-      id: row.dataset.i !== undefined && tasks[Number(row.dataset.i)] && tasks[Number(row.dataset.i)].id
-          ? tasks[Number(row.dataset.i)].id : newTaskId(),
-      name: name || watch,
-      watch_dir: watch,
-      target_dir: target,
-      enabled,
-      keep_source: keep,
-      cms_notify: cmsNotify,
-    });
-  });
-  return out;
+  syncTasksFromDom();
+  return tasks
+    .filter(t => t.watch_dir)
+    .map(t => ({...t, name: t.name || t.watch_dir}));
 }
 
 // ---------------- 下载器路径映射 ----------------
@@ -802,22 +808,32 @@ function renderMaps(){
       <button type="button" class="m-del" data-mi="${i}">删除</button>
     </div>`).join('');
   box.querySelectorAll('.m-del').forEach(btn => {
-    btn.onclick = () => { pathMaps.splice(Number(btn.dataset.mi), 1); renderMaps(); };
+    btn.onclick = () => {
+      syncMapsFromDom();
+      pathMaps.splice(Number(btn.dataset.mi), 1);
+      renderMaps();
+    };
   });
 }
 
-function readMapsFromDom(){
+function syncMapsFromDom(){
   const box = $('mapList');
-  if(!box) return [];
-  return [...box.querySelectorAll('.task-row')]
-    .map(row => ({
-      from: row.querySelector('.m-from').value.trim(),
-      to: row.querySelector('.m-to').value.trim(),
-    }))
-    .filter(m => m.from);
+  if(!box) return;
+  const rows = box.querySelectorAll('.task-row');
+  if(!rows.length) return;
+  pathMaps = [...rows].map(row => ({
+    from: row.querySelector('.m-from').value.trim(),
+    to: row.querySelector('.m-to').value.trim(),
+  }));
+}
+
+function readMapsFromDom(){
+  syncMapsFromDom();
+  return pathMaps.filter(m => m.from);
 }
 
 $('btnAddMap').onclick = () => {
+  syncMapsFromDom();
   pathMaps.push({ from: '', to: '' });
   renderMaps();
 };
@@ -825,7 +841,8 @@ $('btnAddMap').onclick = () => {
 $('btnTrTest').onclick = async () => {
   $('trTip').textContent = '连接中…';
   try{
-    await api('/api/settings', {method:'POST', body: JSON.stringify(collectSettings())});
+    const resp = await api('/api/settings', {method:'POST', body: JSON.stringify(collectSettings())});
+    if(resp && resp.settings) settings = resp.settings;
     const r = await api('/api/tr/test', {method:'POST'});
     $('trTip').textContent = '连接成功，Transmission 版本 ' + (r.version || '未知');
   }catch(e){
@@ -834,7 +851,8 @@ $('btnTrTest').onclick = async () => {
 };
 
 $('btnAddTask').onclick = () => {
-  tasks.push({ id: newTaskId(), name: '', watch_dir: '', target_dir: '/', enabled: true });
+  syncTasksFromDom();
+  tasks.push({ id: newTaskId(), name: '', watch_dir: '', target_dir: '/', enabled: true, keep_source: false, cms_notify: true });
   renderTasks();
 };
 
@@ -842,7 +860,8 @@ $('btnWecomTest').onclick = async () => {
   // 先把当前表单存了，测试才用得上新配置
   $('wecomTip').textContent = '发送中…';
   try{
-    await api('/api/settings', {method:'POST', body: JSON.stringify(collectSettings())});
+    const resp = await api('/api/settings', {method:'POST', body: JSON.stringify(collectSettings())});
+    if(resp && resp.settings) settings = resp.settings;
     await api('/api/wecom/test', {method:'POST'});
     $('wecomTip').textContent = '已发送，看一下企业微信';
   }catch(e){

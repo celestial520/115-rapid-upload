@@ -4,7 +4,7 @@
 
 自带 WebUI（默认端口 `9191`）：扫码授权、多目录监控、状态查看、日志排查全在网页里完成。
 
-当前版本 **v1.9**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
+当前版本 **v1.10**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
 
 ---
 
@@ -383,17 +383,124 @@ docker compose up -d --build
 
 备份迁移把 `/config` 整个拷走即可。
 
+## 架构与开发指南（面向维护者 / AI 接手）
+
+本节梳理项目的代码结构、核心数据流、线程与锁约束，以及测试发布流程，方便后续维护者或 AI 快速接手。
+
+### 1. 目录结构与模块职责
+
+| 路径 | 职责 | 关键符号 / 接口 |
+|---|---|---|
+| `app/main.py` | FastAPI 控制台、鉴权中间件、生命周期管理、HTTP API | `APP_VERSION`、`lifespan`、`auth_guard`、`/api/status`、`/api/settings`、`/api/run`、`/api/115/*`、`/api/files`、`/api/logs` |
+| `app/worker.py` | 后台调度核心（主循环 `scanner`、`watchfiles` 监听线程、Transmission 轮询线程）、秒传/续跑/重试/风控冷却/种子延迟清理 | `Worker`、`run_once`、`_process`、`_flush_events`、`_poll_transmission`、`_flush_torrent_removals`、`status_snapshot` |
+| `app/u115.py` | 115 开放平台客户端（PKCE 扫码授权、token 续期、目录解析/创建、秒传 init 与二次认证、真实上传调度） | `U115Client`、`U115Error`、`U115RiskError`、`access_token`、`request`、`resolve_dir`、`ensure_dir`、`rapid_upload`、`real_upload` |
+| `app/oss.py` | 阿里云 OSS V1 签名分片上传客户端（无 `oss2` 依赖，含分片重试与 HTTP 203 回调检验） | `OssMultipart`、`OssError`、`init_multipart`、`upload_part`、`complete` |
+| `app/notify.py` | 企业微信纯文本推送（token 缓存与 40014/42001 重试、UTF-8 字节截断）+ CMS 增量同步防抖节流门 | `send_wecom`、`request_cms`、`flush_pending`、`notify_gate_info`、`trigger_cms`、`notify_batch` |
+| `app/config.py` | 配置清洗、默认项、原子落盘（`.tmp` + `os.replace`） | `DATA_DIR`、`DEFAULTS`、`load_settings`、`save_settings`、`load_state`、`save_state`、`load_token`、`save_token` |
+| `app/auth.py` | WebUI 登录认证（PBKDF2-HMAC-SHA256 加盐哈希 + HMAC-SHA256 签名 Cookie） | `Auth`、`verify`、`change_password`、`issue_token`、`check_token` |
+| `app/logger.py` | 统一日志（5MB × 3 轮转文件 + stdout，按流式 `deque` 尾部读取） | `setup_logging`、`get_logger`、`tail` |
+| `app/templates/index.html` | 单页控制台（状态卡片、分页文件记录、动态配置表单、目录选择器、115 扫码弹窗、日志查看器、主题切换） | `refresh`、`loadFiles`、`syncTasksFromDom`、`syncMapsFromDom`、`pollQr`、`esc` |
+| `app/templates/login.html` | 登录页（支持系统深浅色模式自适应） | `/api/login` 表单提交 |
+| `tests/test_app.py` | 标准库 `unittest` 单元测试（覆盖版本、Auth、Notify/CMS/WeCom、OSS、U115、Worker 调度与并发边界） | `TestCoreVersionAndAuth`、`TestNotify`、`TestOssAndU115`、`TestWorker` |
+| `Dockerfile` | Python 3.12-slim 镜像构建，构建期执行 `py_compile` 校验 `app/` 全量语法 | `python -c "... py_compile.compile ..."` |
+| `.github/workflows/docker.yml` | CI/CD 工作流：`test`（`compileall` + `unittest`）通过后才执行 `docker` 多架构镜像构建并推至 GHCR | `jobs.test` → `jobs.docker` |
+
+### 2. 核心处理流水线
+
+```text
+触发源：
+  1) Transmission 轮询 (_poll_transmission) ──▶ _forced (source="tr")
+  2) watchfiles 事件 (_start_watcher)      ──▶ _pending ──▶ _flush_events (source="event")
+  3) 每日定时 / 拦截核实 / 手动 / 续跑队列   ──▶ run_once(source="daily"|"retry"|"manual"|"backlog")
+         │
+         ▼
+  Worker.run_once()
+    ├─ 前置检查：115 授权、启用任务、风控冷却 (_risk_ready)
+    ├─ 逐任务解析根目录 CID (ensure_dir；遇 429/405 进冷却并将未处理文件入 _backlog)
+    ├─ 候选遍历：限额 max_files_per_run（超出入 _backlog）；仅实际处理返回结果时计入限额与间隔
+    ▼
+  Worker._process()
+    ├─ 检查稳定期 & 远端同名文件（必须存在 fs 且大小完全一致）
+    ├─ 计算全量 SHA1 + 前 128MB preid
+    ├─ U115Client.rapid_upload()（支持 700/701 二次 SHA1 校验；目录失效自动清缓存重建重试）
+    │    ├─ 命中 ──▶ status="done"，按任务/全局开关决定是否删本地源文件
+    │    └─ 未命中 ──▶ 若开启 real_upload 则走 U115Client.real_upload() + OssMultipart
+    │                  否则记 status="held" 等待重试间隔或次日扫描
+    ▼
+  收尾：更新 tr_progress（整种子删本地完成后排入 tr_remove_queue）→ notify_batch() → _persist()
+```
+
+### 3. 并发线程与锁约束（修改代码前必读）
+
+运行期存在 4 类线程：`scanner`（主调度循环）、`watcher`（`watchfiles` 文件监听）、`tr-poller`（Transmission RPC 轮询）、FastAPI/Uvicorn 请求线程。
+
+| 锁对象 | 保护的数据 | 关键约束（防死锁） |
+|---|---|---|
+| `Worker._run_lock` | `running_scan` 状态切换 | 仅用于互斥进入 `run_once` 扫描标志 |
+| `Worker._lock` | `state`、`self._backlog`、`_tr_remove_queue`、`_tr_progress`、`_tr_file_hash`、`tr_state["missing"]`/`["stale"]`/`["completed"]`/`["removed"]`、`risk_state`、`last_run_at`、`last_results` | **严禁在持有 `Worker._lock` 时调用 `self._persist()`**（`_persist()` 内部会获取 `Worker._lock`） |
+| `Worker._tr_lock` | `_tr_session`、`tr_state["connected"]`/`["error"]`/`["last_poll"]` | `_tr_rpc` 内部持有，不嵌套 `Worker._lock` |
+| `Worker._pending_lock` | `self._pending`、`self._pending_sig` | 供 `watcher` 与主循环安全交换文件事件 |
+| `Worker._forced_lock` | `self._forced`、`self._forced_src` | 供 `tr-poller` 与主循环安全交换已完成种子文件 |
+| `config._lock` | `settings.json` / `state.json` / `115_token.json` 原子写盘 | 所有落盘统一走 `_atomic_write()` |
+| `U115Client._token_lock` / `_qr_lock` | `self._token`（含刷新续期）/ `self._qr_state` | 避免并发请求同时触发 `refreshToken` |
+| `notify._gate_lock` / `_wecom_token_lock` | `notify_gate.json` / `_wecom_token_cache` | 保证 CMS 节流门与企微 token 缓存线程安全 |
+| `Auth._lock` | `auth.json` 读写与改密 | 改密通过内部 `_load_unlocked()` 避免重入死锁 |
+
+### 4. 持久化数据目录（`/config`）
+
+| 路径 | 内容 | 备注 |
+|---|---|---|
+| `/config/settings.json` | WebUI 配置（任务列表、下载器、通知、风控节奏等） | 启动/保存时经过 `sanitize()` 清洗 |
+| `/config/115_token.json` | 115 开放平台 `access_token` / `refresh_token` | 写入后自动尝试设 `0o600` 权限 |
+| `/config/state.json` | 文件状态记录（上限 2000 条）、`tr_done`（上限 5000 条）、`tr_remove`、`risk`、`last_daily_scan`、`last_results` | 原子写入（`.tmp` + `os.replace`） |
+| `/config/notify_gate.json` | CMS 合并节流门状态（`last`、`pending`、`last_error`、`error_at`） | 容器重启不丢待补发状态 |
+| `/config/auth.json` | Web 登录账号、PBKDF2 盐值/迭代次数/哈希、Cookie 签名密钥 | 删掉重启即恢复 `admin / admin` |
+| `/config/logs/app.log` | 运行日志（`app.log.1~3` 轮转，单文件 5MB） | 严禁写入任何密钥或 token |
+
+### 5. 本地校验与 CI/CD 门禁
+
+```bash
+# 1. 语法与字节码检查
+python -m compileall -q -f app tests
+
+# 2. 运行全部单元测试（使用临时 DATA_DIR，不污染本地 /config）
+DATA_DIR=/tmp/u115-test-config python -m unittest discover -s tests -v
+```
+
+- 每次推送 `main` 或打 `v*` tag 会自动触发 `.github/workflows/docker.yml`：先运行 `test` job（`compileall` + `unittest`），全部通过后再运行 `docker` job 构建 `linux/amd64` + `linux/arm64` 镜像并推送到 `ghcr.io`。
+- `Dockerfile` 在构建镜像阶段也会执行全量 `py_compile`，杜绝语法/缩进错误进入镜像。
+
+---
+
 ## 更新日志
 
+### v1.10
+#### 调度、风控与并发修复（`app/worker.py`、`app/main.py`）
+- **修复事件触发空跑根目录校验**：`run_once()` 处理局部事件/下载完成触发时，跳过 `event_files` 为空的任务，不再无谓调用 `ensure_dir` 检查 115 目录。
+- **修复风控冷却判定时机与多任务漏重排**：将 `self._risk_remain() > 0` 检查前移到 `ensure_dir` 调用之前；当 `ensure_dir` 触发 `U115RiskError` 或任务循环遇到停止信号时，不再直接 `break` 丢弃后续任务的 `event_files` 或全量扫描候选文件，而是将剩余待处理文件完整回收入队（`_pending` / `_backlog`），且后续任务在冷却期内不再继续请求 115 接口。
+- **修复空结果占用单轮配额**：`run_once()` 仅在 `_process()` 实际返回结果（或抛异常生成失败项）时才累加 `processed` 计数器并在单条处理后写入 `state.json`，跳过仍在静置期或已 `done` 返回 `None` 的文件，避免吃光 `max_files_per_run` 配额或产生无效写盘。
+- **修复根目录 CID 失效自愈不彻底**：`_process()` 遇到「云端目录不存在」报错时直接调用 `client.ensure_dir(net_dir)` 并刷新 `_cid_cache`，修复任务根目录文件（`net_dir == base`）走 `_ensure_sub_dir` 仍复用失效 `root_cid` 的问题。
+- **补全线程锁覆盖**：为 `_process()` 内对 `record` 字典的所有字段读写、`_clear_stale_missing()`、`_in_incomplete_torrent()`、`tr_state["last_poll"]` 以及 `status_snapshot()` 补齐锁保护；`app/main.py` 的 `/api/status` 与 `/api/tr/test` 统一通过线程安全的快照与 `tr_last_error()` 读取状态。
+- **消除 FastAPI 弃用警告**：`app/main.py` 将 `@app.on_event("startup"/"shutdown")` 迁移为标准 `lifespan` 上下文管理器，并把版本号升级至 `1.10`。
+
+#### 115 接口容错（`app/u115.py`）
+- **401 / Token 失效自动续期重试**：`access_token(force_refresh=...)` 支持强制刷新；`request()` 遇到 HTTP `401` 或 115 业务错误码 `40140125` / `40140126` 时，自动强制刷新 `access_token` 并重试一次请求，避免 token 提前失效导致任务直接报错。
+
+#### 前端设置页交互修复（`app/templates/index.html`）
+- **修复增删任务/路径映射丢失未保存编辑**：新增 `syncTasksFromDom()` 与 `syncMapsFromDom()`，在点击「添加任务/添加路径映射」或「删除」前先将页面输入框的当前值同步回内存数组，避免重绘清空刚刚填写但尚未保存的内容；同步修正测试连接/测试企微保存后的本地基准更新。
+
+#### 测试与文档（`tests/test_app.py`、`README.md`）
+- 新增 5 组单元测试覆盖 401/业务码自动刷新重试、空任务跳过与风控不打穿、空结果不占配额、根目录 CID 自愈以及状态快照一致性。
+- 在 `README.md` 新增「架构与开发指南（面向维护者 / AI 接手）」与详尽版本历史。
+
 ### v1.9
-- 修复 v1.8 在 `app/notify.py`、`app/u115.py`、`app/worker.py` 引入的语法/缩进错误
-- 修复 `app/oss.py` 遇到 OSS HTTP 203（115 回调失败返回 XML）时误判上传成功、导致本地文件被误删的高危问题，并增加分片上传重试与 Session 自动释放
-- 修复 `worker` 与 `u115` 多处误吞 `U115RiskError` 的问题；新增目录 CID 缓存 10 分钟 TTL 与「云端目录不存在」自愈重建
-- 修复 `_flush_torrent_removals` 在未到移除时间时每 2 秒写一次 `state.json` 的问题；统一 `_tr_file_hash` / `_tr_progress` / `state` 的线程锁与清理逻辑
-- 修复 `_backlog` 混桶丢失来源、以及全量扫描撞风控/中断时剩余文件未进续跑队列的问题；严格要求远端文件存在且 `fs` 大小一致才判定已存在
-- 修复企业微信消息按字符而非 UTF-8 字节截断、token 失效未重试、`gettoken` 错误不透出，以及 CMS 非 200 `code` 未判失败、冷却为 0 出错退避倒计时显示为 0 的问题
-- 修复浏览 115 目录时误创建空目录的问题（改为只读解析）；修复前端 `fmtList` / `loadDir` 未转义 XSS、扫码弹窗关闭后长轮询继续调度、以及登录页深色模式输入框白底白字的问题
-- 新增 `tests/test_app.py` 单元测试，并在 `Dockerfile` 与 GitHub Actions（`.github/workflows/docker.yml`）加入编译检查与测试门禁
+- **修复 P0 启动阻断错误**：修复 v1.8 在 `app/notify.py`（`request_cms`、`flush_pending`、`_gate_load`）、`app/u115.py`（`real_upload`）与 `app/worker.py`（`run_once`）中遗留的语法/缩进错误。
+- **修复 OSS 回调误判与连接泄漏（`app/oss.py`、`app/u115.py`）**：OSS 返回 HTTP `203`（115 回调失败返回 XML）时不再兜底返回 `{"state": True}`，防止误判上传成功并删除本地源文件；`upload_part` 增加最多 2 次退避重试；通过上下文管理器自动关闭 `OssMultipart.session`。
+- **补全风控异常透传与目录缓存自愈（`app/worker.py`、`app/u115.py`）**：修复 `_ensure_sub_dir`、`find_file`、`_process`、`/open/upload/resume` 捕获 `U115Error`/`Exception` 时误吞子类 `U115RiskError` 的问题；`self._cid_cache` 增加 10 分钟 TTL；`rapid_upload` 二次认证后同步刷新 `code` 字段；`_refresh` 严格校验返回包含 `access_token`；新增只读 `resolve_dir()` 供 `/api/115/dirs` 浏览，不再在浏览目录时误创建空文件夹。
+- **修复高并发写盘与状态一致性（`app/worker.py`、`app/auth.py`、`app/config.py`、`app/logger.py`）**：修复 `_flush_torrent_removals` 在无到期种子时每 2 秒触发 `_persist()` 写盘的问题；`_mark_tr_file_done` 改为 `pop` `_tr_file_hash` 防止重复计数；`_backlog` 改为按文件分别保留来源 `source`；远端同名文件匹配要求 `fs` 非空且大小一致；`watchfiles` 监听尊重 `recursive` 开关且按最长 `watch_dir` 前缀归属任务；`Auth` 加锁并按记录的 `iterations` 校验；`115_token.json` 写入尝试设 `0o600`；日志尾部读取改用流式 `deque`。
+- **修复通知边界问题（`app/notify.py`）**：企业微信改为按 UTF-8 字节截断（`<= 2000` 字节）避免中文消息超 2048 字节被拒；`_wecom_fetch_token` 加锁并在失败时透出 `errcode`/`errmsg`；`send_wecom` 遇 `40014`/`42001` 自动清缓存重取 token 重试一次并校验数字 `AgentId`；`trigger_cms` 校验非 `0`/`200` 的 `code`；修复冷却为 0 出错退避 60 秒时 `wait_sec` 显示为 0 的问题。
+- **修复前端安全与深色模式缺陷（`app/templates/index.html`、`app/templates/login.html`）**：修复 `fmtList` / `loadDir` 拼接 `innerHTML` 未转义 XSS、`esc()` 补全 `>` 和 `'`；修复二维码弹窗关闭后 `clearInterval` 误用及长轮询返回继续调度的问题；补齐 `retry`/`backlog` 来源中文标签与状态错误自动清除；修复登录页深色模式下输入框 `background:#fff` 导致白底白字的问题。
+- **建立构建与测试门禁（`tests/test_app.py`、`Dockerfile`、`.github/workflows/docker.yml`）**：新增单元测试集与编译检查，`test` 通过后才构建多架构 Docker 镜像。
 
 ### v1.8
 - 修复 `real_upload` 捕获 `U115Error` 时误吞子类 `U115RiskError`、以及二次认证请求未隔离风控异常的问题
@@ -414,6 +521,14 @@ docker compose up -d --build
 - 修复风控冷却期间非事件来源任务（TR / 续跑 / 重试）入队丢失原来源及 `_risk_logged` 未重置的问题
 - 修复 `_list_candidates` 排序时遇到文件消失未捕获 `OSError`、同名文件未校验大小、以及 0 字节文件进度除零异常
 - 修复 115 接口将所有 HTTP 4xx 误判为风控冷却的问题（现仅针对 405 / 429 及明确风控业务码触发冷却）
+
+### v1.1 ~ v1.6 里程碑摘要
+- **v1.6**：全量扫描跳过已传完文件（不再消耗老文件配额），超出每轮上限的文件进续跑队列当天消化完成。
+- **v1.5**：区分「种子内容已不存在」与「路径映射错误」，新增秒传重试间隔（默认 120 分钟），重试失败不刷屏通知。
+- **v1.4**：整种子秒传完成并删除本地文件后，延迟从 Transmission 移除种子（`delete-local-data=false`）。
+- **v1.3 / v1.3.1**：新增上传节奏限制（每轮上限 / 文件间隔 / 405-429 风控冷却）及关闭下载器/改映射后清理陈旧未匹配警告。
+- **v1.2**：增加目录 CID 缓存失效自愈及 CMS 5 分钟通知防抖合并节流落盘。
+- **v1.1**：移除 Muvyo 功能，页面顶部新增版本显示标签。
 
 ## 免责声明
 

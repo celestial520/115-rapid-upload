@@ -1,6 +1,7 @@
 """
 115秒传助手 · Web 控制台
 """
+from contextlib import asynccontextmanager
 import io
 import threading
 import time
@@ -28,14 +29,42 @@ TEMPLATE = BASE_DIR / "templates" / "index.html"
 LOGIN_TEMPLATE = BASE_DIR / "templates" / "login.html"
 
 # 版本号：页面右上角会显示，用来确认容器是否真的更新了
-APP_VERSION = "1.9"
+APP_VERSION = "1.10"
 
 load_settings()
 auth = Auth()
 client = U115Client()
 worker = Worker(client)
 
-app = FastAPI(title="115秒传助手", docs_url=None, redoc_url=None)
+
+def on_startup() -> None:
+    cfg = get_settings()
+    tasks = cfg.get("tasks") or []
+    logger.info(
+        "115秒传助手启动：数据目录=%s，任务 %d 个，日志=%s"
+        % (DATA_DIR, len(tasks), LOG_FILE)
+    )
+    if not tasks:
+        logger.warning("还没有配置监控任务，请到网页「设置 → 监控任务」添加")
+    if not client.is_authorized():
+        logger.warning("115 尚未授权，请到网页扫码登录")
+    worker.start()
+
+
+def on_shutdown() -> None:
+    worker.stop()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    on_startup()
+    try:
+        yield
+    finally:
+        on_shutdown()
+
+
+app = FastAPI(title="115秒传助手", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 PUBLIC_PATHS = {
     "/login",
@@ -160,7 +189,7 @@ def api_tr_test() -> Dict[str, Any]:
     data = worker._tr_rpc("session-get", {"fields": ["version"]})
     if not data:
         raise HTTPException(
-            status_code=400, detail=worker.tr_state.get("error") or "连接失败"
+            status_code=400, detail=worker.tr_last_error() or "连接失败"
         )
     arguments = data.get("arguments") or {}
     return {"ok": True, "version": arguments.get("version") or "未知"}
@@ -184,26 +213,6 @@ def api_wecom_test() -> Dict[str, Any]:
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
     return {"ok": True}
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    cfg = get_settings()
-    tasks = cfg.get("tasks") or []
-    logger.info(
-        "115秒传助手启动：数据目录=%s，任务 %d 个，日志=%s"
-        % (DATA_DIR, len(tasks), LOG_FILE)
-    )
-    if not tasks:
-        logger.warning("还没有配置监控任务，请到网页「设置 → 监控任务」添加")
-    if not client.is_authorized():
-        logger.warning("115 尚未授权，请到网页扫码登录")
-    worker.start()
-
-
-@app.on_event("shutdown")
-def on_shutdown() -> None:
-    worker.stop()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -253,14 +262,14 @@ def api_status() -> Dict[str, Any]:
         "pending_count": snap["pending_count"],
         "tr_enabled": bool(cfg.get("tr_enabled")),
         "tr_url": cfg.get("tr_url"),
-        "tr_connected": bool(worker.tr_state.get("connected")),
-        "tr_error": worker.tr_state.get("error") or "",
-        "tr_completed": worker.tr_state.get("completed") or 0,
+        "tr_connected": snap["tr_connected"],
+        "tr_error": snap["tr_error"],
+        "tr_completed": snap["tr_completed"],
         "tr_unmatched": snap["tr_unmatched"],
         "tr_last_poll": time.strftime(
-            "%m-%d %H:%M:%S", time.localtime(float(worker.tr_state.get("last_poll") or 0))
+            "%m-%d %H:%M:%S", time.localtime(snap["tr_last_poll"])
         )
-        if worker.tr_state.get("last_poll")
+        if snap["tr_last_poll"]
         else "",
         "u115_authorized": client.is_authorized(),
         "u115_authorized_at": time.strftime(
@@ -269,22 +278,18 @@ def api_status() -> Dict[str, Any]:
         if token.get("refresh_time")
         else "",
         "running_scan": worker.running_scan,
-        "last_run_at": time.strftime("%m-%d %H:%M:%S", time.localtime(worker.last_run_at))
-        if worker.last_run_at
+        "last_run_at": time.strftime("%m-%d %H:%M:%S", time.localtime(snap["last_run_at"]))
+        if snap["last_run_at"]
         else "",
         "last_error": worker.last_error,
-        "last_results": worker.last_results,
+        "last_results": snap["last_results"],
         "file_total": snap["file_total"],
         "last_cleanup_count": snap["last_cleanup_count"],
         "notify_gate": notify_gate_info(),
-        "risk": {
-            "remain": int(worker._risk_remain()),
-            "count": int(worker.risk_state.get("count") or 0),
-            "last": worker.risk_state.get("last") or "",
-        },
+        "risk": snap["risk"],
         "tr_remove": {
             "pending": len(tr_remove_list),
-            "removed": int(worker.tr_state.get("removed") or 0),
+            "removed": snap["tr_removed"],
             "next": next_remove,
         },
     }
