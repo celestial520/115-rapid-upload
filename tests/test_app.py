@@ -20,8 +20,8 @@ from app import worker as worker_mod  # noqa: E402
 
 
 class TestCoreVersionAndAuth(unittest.TestCase):
-    def test_version_is_1_10(self):
-        self.assertEqual(main_mod.APP_VERSION, "1.10")
+    def test_version_is_1_11(self):
+        self.assertEqual(main_mod.APP_VERSION, "1.11")
 
     def test_auth_change_password_and_iterations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -389,6 +389,183 @@ class TestWorker(unittest.TestCase):
         self.assertEqual(snap["tr_completed"], 3)
         self.assertEqual(snap["tr_removed"], 2)
         self.assertEqual(snap["risk"]["count"], 1)
+
+    def test_hash_pair_preid_is_128kb_and_uppercase(self):
+        import hashlib
+
+        self.assertEqual(worker_mod.PREID_SIZE, 128 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = Path(tmp) / "movie.mkv"
+            payload = (b"A" * (128 * 1024)) + (b"B" * (72 * 1024))
+            fpath.write_bytes(payload)
+            st = fpath.stat()
+            sha1, preid, size_before, mtime_ns_before = worker_mod.Worker._hash_pair(fpath)
+            expected_sha1 = hashlib.sha1(payload).hexdigest().upper()
+            expected_preid = hashlib.sha1(payload[: 128 * 1024]).hexdigest().upper()
+            self.assertEqual(sha1, expected_sha1)
+            self.assertEqual(preid, expected_preid)
+            self.assertEqual(size_before, len(payload))
+            self.assertEqual(mtime_ns_before, int(st.st_mtime_ns))
+
+    def test_unstable_file_during_hash_raises_skips_cache_and_requeues(self):
+        import builtins
+
+        w, client = self._make_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = Path(tmp)
+            fpath = watch / "growing.mkv"
+            fpath.write_bytes(b"0" * 8192)
+            cfg = {
+                "enabled": True,
+                "max_files_per_run": 10,
+                "upload_delay_sec": 0,
+                "stable_seconds": 0,
+                "delete_source": False,
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "name": "电影",
+                        "watch_dir": str(watch),
+                        "target_dir": "/电影",
+                        "enabled": True,
+                    }
+                ],
+            }
+            client.ensure_dir.return_value = "10"
+            client.find_file.return_value = None
+            w._tr_file_hash[fpath.as_posix()] = "tor1"
+            w._tr_progress["tor1"] = {"name": "Tor1", "total": 1, "done": 0}
+
+            real_open = builtins.open
+            appended = {"done": False}
+
+            def fake_open(file, mode="r", *args, **kwargs):
+                handle = real_open(file, mode, *args, **kwargs)
+                if Path(file) == fpath and mode == "rb" and not appended["done"]:
+                    orig_read = handle.read
+
+                    def wrapped_read(n=-1):
+                        chunk = orig_read(n)
+                        if chunk and not appended["done"]:
+                            appended["done"] = True
+                            with real_open(fpath, "ab") as wf:
+                                wf.write(b"APPENDED_DURING_HASH")
+                        return chunk
+
+                    handle.read = wrapped_read
+                return handle
+
+            with patch.object(worker_mod, "get_settings", return_value=cfg), patch.object(
+                worker_mod, "save_state"
+            ), patch.object(worker_mod, "notify_batch", return_value=[]), patch(
+                "builtins.open", side_effect=fake_open
+            ):
+                res = w.run_once(skip_stable=True, event_files={"t1": [fpath]}, source="tr")
+
+            self.assertEqual(res, [])
+            client.rapid_upload.assert_not_called()
+            self.assertEqual(w._tr_progress["tor1"]["done"], 0)
+            self.assertIn(fpath.as_posix(), w._backlog.get("t1", {}))
+            self.assertEqual(w._backlog["t1"][fpath.as_posix()][1], "unstable")
+            rec = w.state["files"].get("t1|growing.mkv") or {}
+            self.assertNotIn("sha1", rec)
+            self.assertNotIn("preid", rec)
+
+    def test_unstable_source_waits_for_quiet_period_then_succeeds(self):
+        w, client = self._make_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = Path(tmp)
+            fpath = watch / "settling.mkv"
+            fpath.write_bytes(b"movie-bytes")
+            cfg = {
+                "enabled": True,
+                "max_files_per_run": 10,
+                "upload_delay_sec": 0,
+                "stable_seconds": 10,
+                "delete_source": False,
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "name": "电影",
+                        "watch_dir": str(watch),
+                        "target_dir": "/电影",
+                        "enabled": True,
+                        "keep_source": True,
+                    }
+                ],
+            }
+            client.ensure_dir.return_value = "10"
+            client.find_file.return_value = None
+            client.rapid_upload.return_value = (True, "秒传成功")
+
+            with patch.object(worker_mod, "get_settings", return_value=cfg), patch.object(
+                worker_mod, "save_state"
+            ), patch.object(worker_mod, "notify_batch", return_value=[]), patch.object(
+                w, "_hash_pair", wraps=w._hash_pair
+            ) as mock_hp:
+                res1 = w.run_once(
+                    skip_stable=True, event_files={"t1": [fpath]}, source="unstable"
+                )
+                self.assertEqual(res1, [])
+                mock_hp.assert_not_called()
+                client.rapid_upload.assert_not_called()
+                self.assertIn(fpath.as_posix(), w._backlog.get("t1", {}))
+                self.assertEqual(w._backlog["t1"][fpath.as_posix()][1], "unstable")
+
+                w._backlog.clear()
+                old_ts = time.time() - 60
+                os.utime(fpath, (old_ts, old_ts))
+                res2 = w.run_once(
+                    skip_stable=True, event_files={"t1": [fpath]}, source="unstable"
+                )
+                self.assertEqual(len(res2), 1)
+                self.assertEqual(res2[0]["status"], "成功")
+                self.assertEqual(mock_hp.call_count, 1)
+                client.rapid_upload.assert_called_once()
+
+    def test_legacy_cache_without_hash_ver_is_invalidated_and_recomputed(self):
+        import hashlib
+
+        w, client = self._make_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = Path(tmp)
+            fpath = watch / "legacy.mkv"
+            payload = (b"X" * (128 * 1024)) + (b"Y" * (24 * 1024))
+            fpath.write_bytes(payload)
+            st = fpath.stat()
+            task = {
+                "id": "t1",
+                "name": "电影",
+                "watch_dir": str(watch),
+                "target_dir": "/电影",
+                "keep_source": True,
+            }
+            cfg = {"stable_seconds": 0, "delete_source": False}
+            w.state["files"]["t1|legacy.mkv"] = {
+                "size": int(st.st_size),
+                "mtime": int(st.st_mtime),
+                "status": "held",
+                "sha1": "oldlowercasehash000000000000000000000000",
+                "preid": "old128mbhash0000000000000000000000000000",
+                "tries": 1,
+            }
+            client.find_file.return_value = None
+            client.rapid_upload.return_value = (True, "秒传成功")
+
+            with patch.object(worker_mod, "save_state"):
+                res = w._process(fpath, watch, "1", cfg, True, task, "retry")
+
+            expected_sha1 = hashlib.sha1(payload).hexdigest().upper()
+            expected_preid = hashlib.sha1(payload[: 128 * 1024]).hexdigest().upper()
+            self.assertEqual(res["status"], "成功")
+            call_args = client.rapid_upload.call_args.args
+            self.assertEqual(call_args[3], expected_sha1)
+            self.assertEqual(call_args[4], expected_preid)
+            rec = w.state["files"]["t1|legacy.mkv"]
+            self.assertEqual(rec["hash_ver"], worker_mod.HASH_VER)
+            self.assertEqual(rec["mtime_ns"], int(st.st_mtime_ns))
+            self.assertEqual(rec["sha1"], expected_sha1)
+            self.assertEqual(rec["preid"], expected_preid)
 
 
 if __name__ == "__main__":

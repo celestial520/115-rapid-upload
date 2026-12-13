@@ -4,7 +4,7 @@
 
 自带 WebUI（默认端口 `9191`）：扫码授权、多目录监控、状态查看、日志排查全在网页里完成。
 
-当前版本 **v1.10**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
+当前版本 **v1.11**（页面右上角的版本标签，可用来确认容器是否真的更新了）。
 
 ---
 
@@ -473,6 +473,13 @@ DATA_DIR=/tmp/u115-test-config python -m unittest discover -s tests -v
 ---
 
 ## 更新日志
+
+### v1.11
+#### 秒传 SHA1 稳定性与 115 规范修复（`app/worker.py`、`app/u115.py`）
+- **算哈希前后双校验防读半成品**：`_hash_pair()` 读盘前后采集 `st_size` 与 `st_mtime_ns` 并核对累计读取字节数，任一变化立即抛出 `_FileUnstableError`、放弃脏结果并放回队列等待静默，防止正在写入或刷盘中的文件算出错乱 SHA1 或被误标为完成。
+- **纳秒级 `mtime_ns` 缓存与自动作废旧缓存**：事件去抖、`record` 缓存判定及 `_already_done()` 全面升级支持纳秒级 `mtime_ns`（向下兼容仅含 `mtime` 的旧记录），新增 `HASH_VER = 2` 自动作废旧版 128MB/小写缓存并重算。
+- **修正 `preid` 为前 128KB 大写 SHA1**：将 `PREID_SIZE` 从 `128MB` 修正为符合 115 开放平台规范的 `128KB`（`128 * 1024`），并在 `_hash_pair()` 与 `u115.py` (`rapid_upload` / `real_upload`) 中统一输出大写 `sha1` / `preid`。
+- **上报秒传日志打印完整 SHA1 / preid**：调用 `rapid_upload` 前记录 `rel_posix`、`size`、`mtime_ns`、完整 `sha1` 与 `preid`，便于对照排查。
 
 ### v1.10
 #### 调度、风控与并发修复（`app/worker.py`、`app/main.py`）

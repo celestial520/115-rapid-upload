@@ -19,8 +19,13 @@ from .u115 import U115Client, U115Error, U115RiskError
 logger = get_logger()
 
 CHUNK = 4 * 1024 * 1024
-PREID_SIZE = 128 * 1024 * 1024
+PREID_SIZE = 128 * 1024
 CID_CACHE_TTL = 600
+HASH_VER = 2
+
+
+class _FileUnstableError(Exception):
+    pass
 
 
 def fmt_size(size: int) -> str:
@@ -529,7 +534,7 @@ class Worker:
                 continue
             try:
                 stat = path.stat()
-                sig = (int(stat.st_size), int(stat.st_mtime))
+                sig = (int(stat.st_size), int(stat.st_mtime_ns))
             except Exception:
                 continue
             # 大小/时间还在变 → 继续等（重置计时）
@@ -698,6 +703,7 @@ class Worker:
                             requeue(candidates[idx:])
                             break
                     item = None
+                    unstable = False
                     try:
                         item = self._process(
                             path, watch, cid, cfg, skip_stable, task, source
@@ -707,6 +713,13 @@ class Worker:
                         # 当前这个文件也没传成功，和后面的一起放回队列
                         requeue(candidates[idx:])
                         break
+                    except _FileUnstableError as err:
+                        unstable = True
+                        if source != "unstable":
+                            logger.info(
+                                f"[worker] {path.name} 仍在写入或发生变化（{err}），放弃本次结果并放回队列等待稳定"
+                            )
+                        self._enqueue_backlog(task_id, [path], "unstable")
                     except Exception as err:
                         item = {
                             "file": path.name,
@@ -728,7 +741,7 @@ class Worker:
                         if item.get("status") == "成功":
                             self._mark_tr_file_done(path, item)
                         self._persist()
-                    elif skip_stable:
+                    elif skip_stable and not unstable:
                         # 已在其他通道标记完成的文件（如已在 done 中）也补齐种子进度
                         self._mark_tr_file_done(path, {"local_deleted": not path.exists()})
 
@@ -772,10 +785,21 @@ class Worker:
             stat = path.stat()
         except FileNotFoundError:
             return None
-        size, mtime = int(stat.st_size), int(stat.st_mtime)
+        size = int(stat.st_size)
+        mtime = int(stat.st_mtime)
+        mtime_ns = int(stat.st_mtime_ns)
         task_id = str(task.get("id") or "default")
         rel_posix = path.relative_to(watch).as_posix()
         key = f"{task_id}|{rel_posix}"
+
+        # 在建目录/查重之前先做稳定检查：未稳定直接退出或抛回等待队列，只做 stat() 不读盘
+        stable = max(0, int(cfg.get("stable_seconds") or 0))
+        if source == "unstable":
+            wait_sec = max(5, stable)
+            if time.time() - stat.st_mtime < wait_sec:
+                raise _FileUnstableError(f"等待文件静默满 {wait_sec} 秒")
+        elif not skip_stable and stable and time.time() - stat.st_mtime < stable:
+            return None
 
         # 保持本地目录结构：/115/蜘蛛侠/第一季/第一集.mkv -> 网盘 {目标目录}/蜘蛛侠/第一季/
         net_dir = self._net_dir_for(task, rel_posix)
@@ -794,19 +818,32 @@ class Worker:
         with self._lock:
             files = self.state["files"]
             record = files.get(key)
-            if not isinstance(record, dict) or record.get("size") != size or record.get("mtime") != mtime:
-                record = {"size": size, "mtime": mtime, "first_seen": time.time(), "tries": 0}
+            same_record = (
+                isinstance(record, dict)
+                and record.get("size") == size
+                and (
+                    (record.get("mtime_ns") is not None and record.get("mtime_ns") == mtime_ns)
+                    or (record.get("mtime_ns") is None and record.get("mtime") == mtime)
+                )
+            )
+            if not same_record:
+                record = {
+                    "size": size,
+                    "mtime": mtime,
+                    "mtime_ns": mtime_ns,
+                    "first_seen": time.time(),
+                    "tries": 0,
+                }
                 files[key] = record
             already_done = record.get("status") == "done"
-            sha1 = record.get("sha1")
-            preid = record.get("preid")
+            if record.get("hash_ver") == HASH_VER:
+                sha1 = record.get("sha1")
+                preid = record.get("preid")
+            else:
+                sha1 = None
+                preid = None
 
         if already_done:
-            return None
-
-        # 文件可能还在写入（下载器/文件事件触发时已知写完，跳过这个检查）
-        stable = max(0, int(cfg.get("stable_seconds") or 0))
-        if not skip_stable and stable and time.time() - mtime < stable:
             return None
 
         # 网盘已有同名文件（校验文件大小一致才视为已传，避免同名不同文件误删本地源文件）
@@ -820,6 +857,8 @@ class Worker:
                         record["status"] = "done"
                         record["done_at"] = now
                         record["last_try"] = now
+                        record["mtime"] = mtime
+                        record["mtime_ns"] = mtime_ns
                         record["note"] = "网盘已有同名文件"
                     deleted = self._finish_local(path, cfg, task)
                     return {
@@ -838,12 +877,35 @@ class Worker:
             pass
 
         if not sha1 or not preid:
-            sha1, preid = self._hash_pair(path)
+            try:
+                sha1, preid, hashed_size, hashed_mtime_ns = self._hash_pair(path)
+            except FileNotFoundError:
+                return None
+            if hashed_size != size or hashed_mtime_ns != mtime_ns:
+                raise _FileUnstableError(
+                    f"算哈希前后文件状态不一致（size={size}->{hashed_size}, mtime_ns={mtime_ns}->{hashed_mtime_ns}）"
+                )
+        else:
+            try:
+                cur_stat = path.stat()
+            except FileNotFoundError:
+                return None
+            if int(cur_stat.st_size) != size or int(cur_stat.st_mtime_ns) != mtime_ns:
+                raise _FileUnstableError(
+                    f"复用缓存前文件发生变化（size={size}->{int(cur_stat.st_size)}, mtime_ns={mtime_ns}->{int(cur_stat.st_mtime_ns)}）"
+                )
         with self._lock:
+            record["mtime"] = mtime
+            record["mtime_ns"] = mtime_ns
+            record["hash_ver"] = HASH_VER
             record["sha1"], record["preid"] = sha1, preid
             record["last_try"] = time.time()
             record["tries"] = int(record.get("tries") or 0) + 1
             record["source"] = source
+
+        logger.info(
+            f"[worker] 上报 115 秒传：{rel_posix} | size={size} | mtime_ns={mtime_ns} | sha1={sha1} | preid={preid}"
+        )
 
         def _do_rapid(dir_cid: str) -> Tuple[bool, str]:
             return self.client.rapid_upload(
@@ -1112,10 +1174,11 @@ class Worker:
             stat = path.stat()
         except OSError:
             return False
-        return (
-            record.get("size") == int(stat.st_size)
-            and record.get("mtime") == int(stat.st_mtime)
-        )
+        if record.get("size") != int(stat.st_size):
+            return False
+        if record.get("mtime_ns") is not None:
+            return record.get("mtime_ns") == int(stat.st_mtime_ns)
+        return record.get("mtime") == int(stat.st_mtime)
 
     def _list_candidates(
         self, watch: Path, cfg: Dict[str, Any], task: Optional[Dict[str, Any]] = None
@@ -1144,21 +1207,39 @@ class Worker:
         return result
 
     @staticmethod
-    def _hash_pair(path: Path) -> Tuple[str, str]:
+    def _hash_pair(path: Path) -> Tuple[str, str, int, int]:
+        st_before = path.stat()
+        size_before = int(st_before.st_size)
+        mtime_ns_before = int(st_before.st_mtime_ns)
         sha1_all = hashlib.sha1()
         sha1_pre = hashlib.sha1()
         remain = PREID_SIZE
+        total_read = 0
         with open(path, "rb") as handle:
             while True:
                 chunk = handle.read(CHUNK)
                 if not chunk:
                     break
+                total_read += len(chunk)
                 sha1_all.update(chunk)
                 if remain > 0:
                     take = chunk[:remain]
                     sha1_pre.update(take)
                     remain -= len(take)
-        return sha1_all.hexdigest(), sha1_pre.hexdigest()
+        st_after = path.stat()
+        size_after = int(st_after.st_size)
+        mtime_ns_after = int(st_after.st_mtime_ns)
+        if size_after != size_before or mtime_ns_after != mtime_ns_before or total_read != size_before:
+            raise _FileUnstableError(
+                f"算哈希期间文件发生变化：size={size_before}->{size_after}, "
+                f"mtime_ns={mtime_ns_before}->{mtime_ns_after}, read={total_read}"
+            )
+        return (
+            sha1_all.hexdigest().upper(),
+            sha1_pre.hexdigest().upper(),
+            size_before,
+            mtime_ns_before,
+        )
 
     @staticmethod
     def _sign_value(path: Path, sign_check: str) -> Optional[str]:

@@ -357,6 +357,8 @@ class U115Client:
         只做秒传：能秒传就创建网盘文件，不能就返回失败（不做真实上传）
         返回 (是否成功, 说明)
         """
+        sha1 = str(sha1 or "").strip().upper()
+        preid = str(preid or "").strip().upper()
         init_data = {
             "file_name": name,
             "file_size": size,
@@ -445,6 +447,8 @@ class U115Client:
         except Exception as err:
             return False, f"读取文件失败：{err}"
 
+        sha1 = str(sha1 or "").strip().upper()
+        preid = str(preid or "").strip().upper()
         target_param = f"U_1_{cid}"
         init_data = {
             "file_name": name,
