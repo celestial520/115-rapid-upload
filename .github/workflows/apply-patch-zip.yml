@@ -1,0 +1,158 @@
+name: Apply Patch Zip
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*-update.zip'
+      - 'patches/*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  apply-patch:
+    runs-on: ubuntu-latest
+    outputs:
+      applied: ${{ steps.extract.outputs.applied }}
+      commit_sha: ${{ steps.commit.outputs.commit_sha }}
+      release_tag: ${{ steps.extract.outputs.detected_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Extract patch zip and clean up
+        id: extract
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, zipfile
+          from pathlib import Path
+
+          repo_root = Path('.').resolve()
+          candidates = sorted(
+              list(repo_root.glob('*-update.zip')) + list((repo_root / 'patches').glob('*.zip'))
+          )
+          if not candidates:
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                  out.write('applied=false\n')
+              raise SystemExit(0)
+
+          applied_names = []
+          detected_tag = ''
+          for zip_path in candidates:
+              m = re.search(r'(v\d+\.\d+(?:\.\d+)?)', zip_path.name)
+              if m:
+                  detected_tag = m.group(1)
+              with zipfile.ZipFile(zip_path, 'r') as zf:
+                  members = [info for info in zf.infolist() if not info.is_dir() and not info.filename.startswith('__MACOSX/')]
+                  parts_list = [Path(info.filename).parts for info in members]
+                  strip_prefix = None
+                  if parts_list and all(len(p) > 1 and p[0] == parts_list[0][0] for p in parts_list):
+                      if parts_list[0][0] not in {'app', 'tests', 'static', 'templates', '.github'}:
+                          strip_prefix = parts_list[0][0]
+                  for info in members:
+                      rel = Path(info.filename)
+                      if strip_prefix and rel.parts[0] == strip_prefix:
+                          rel = Path(*rel.parts[1:])
+                      if rel.is_absolute() or '..' in rel.parts:
+                          raise ValueError(f'Unsafe path: {info.filename}')
+                      if rel.parts and rel.parts[0] == '.github':
+                          continue
+                      target = (repo_root / rel).resolve()
+                      if not str(target).startswith(str(repo_root) + os.sep):
+                          raise ValueError(f'Escaped root: {info.filename}')
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(info, 'r') as src, open(target, 'wb') as dst:
+                          dst.write(src.read())
+              zip_path.unlink()
+              applied_names.append(zip_path.name)
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write('applied=true\n')
+              out.write(f"names={', '.join(applied_names)}\n")
+              out.write(f"detected_tag={detected_tag}\n")
+          PYEOF
+
+      - name: Commit extracted files
+        id: commit
+        if: steps.extract.outputs.applied == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: apply patch (${{ steps.extract.outputs.names }})"
+            git push origin HEAD:main
+          fi
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: apply-patch
+    if: needs.apply-patch.outputs.applied == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.apply-patch.outputs.commit_sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Compile check
+        run: python -m compileall -q -f app tests
+
+      - name: Run unit tests
+        env:
+          DATA_DIR: /tmp/u115-test-config
+        run: python -m unittest discover -s tests -v
+
+  docker:
+    needs: [apply-patch, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.apply-patch.outputs.commit_sha }}
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        shell: bash
+        run: |
+          TAGS="${{ env.IMAGE }}:latest"
+          if [ -n "${{ needs.apply-patch.outputs.release_tag }}" ]; then
+            TAGS="${TAGS},${{ env.IMAGE }}:${{ needs.apply-patch.outputs.release_tag }}"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
